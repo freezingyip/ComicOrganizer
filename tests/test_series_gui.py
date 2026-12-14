@@ -54,9 +54,24 @@ class SeriesGuiTests(unittest.TestCase):
                 m.switchSeries(second, autoRecognize:false)
                 precondition(m.title == "第二套" && m.authors == "作者乙")
                 precondition(m.sources.count == 1 && !m.sources[0].chosen)
-                m.sources[0].chosen = true
+                m.selectAllSources()
+                precondition(m.sources[0].chosen)
+                m.clearSelection()
+                precondition(!m.sources[0].chosen)
+                m.selectAllSources()
                 m.switchSeries(first, autoRecognize:false)
                 precondition(m.title == "第一套" && m.authors == "我修改的作者")
+                m.clearSelection()
+                m.selectAllSources()
+                precondition(m.sources.filter { $0.chosen }.count == 2)
+                let rar = m.sources.firstIndex { $0.kind == "rar" }!
+                m.sources[rar].volume = "02"
+                m.sources[rar].chosen = true
+                m.selectAllSources()
+                precondition(m.sources[rar].chosen && m.sources.filter { $0.chosen }.count == 3)
+                m.switchSeries(second, autoRecognize:false)
+                precondition(m.sources[0].chosen)
+                m.switchSeries(first, autoRecognize:false)
                 precondition(m.sources.first(where: { $0.volume == "1" })!.chosen)
                 let unknown=m.seriesOptions.first { !$0.confident }!.id
                 m.switchSeries(unknown,autoRecognize:false)

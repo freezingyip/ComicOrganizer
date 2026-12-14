@@ -750,6 +750,36 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
         }
         return key
     }
+    func selectAllSources() {
+        guard !busy else { return }
+        var groups: [String: [Int]] = [:]
+        var updated = sources
+        for (i, source) in sources.enumerated() {
+            let key = numberKind == "chapter" ? chapterKey(source.volume) :
+                Int(source.volume).flatMap { $0 > 0 ? String($0) : nil }
+            if let key { groups[key, default: []].append(i) }
+        }
+        var unresolved = 0
+        for indices in groups.values {
+            if indices.count == 1, let i = indices.first {
+                if updated[i].error == nil { updated[i].chosen = true }
+            } else if indices.filter({ updated[$0].chosen }).count != 1 {
+                unresolved += 1
+            }
+        }
+        sources = updated
+        var message = "已選取 \(updated.filter(\.chosen).count) 個來源。"
+        if unresolved > 0 { message += "有 \(unresolved) 個重複編號，請各選一個來源。" }
+        if groups.values.reduce(0, { $0 + $1.count }) < sources.count || sources.contains(where: { $0.error != nil }) {
+            message += "請檢查編號或讀取有問題的來源。"
+        }
+        status = message
+    }
+    func clearSelection() {
+        guard !busy else { return }
+        sources = sources.map { var item = $0; item.chosen = false; return item }
+        status = "已取消目前系列的所有勾選。"
+    }
     func target(_ s: Source) -> String {
         let metadata = [title, authors, publisher, edition]
             .map { safePart($0) }
@@ -854,7 +884,15 @@ struct ContentView: View {
                         Spacer()
                         Picker("編號類型", selection: $model.numberKind) { Text("單行本（卷）").tag("volume"); Text("單話").tag("chapter") }.pickerStyle(.segmented).frame(width:220).disabled(model.busy)
                     }
-                    Text("只處理目前系列；同一編號只能選一個來源。已有 RAR 預設不勾選；可用「系列」調整分組。").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("全選") { model.selectAllSources() }
+                            .help("包含已有的 RAR。重複編號保留原有選擇。")
+                        Button("取消全選") { model.clearSelection() }
+                            .disabled(!model.sources.contains(where: { $0.chosen }))
+                        Spacer()
+                        Text("已選 \(model.sources.filter(\.chosen).count) / \(model.sources.count)").monospacedDigit().foregroundStyle(.secondary)
+                    }.disabled(model.busy || model.sources.isEmpty)
+                    Text("全選包含目前系列的 RAR。重複編號請自行選擇一個來源。").font(.caption).foregroundStyle(.secondary)
                     if model.numberKind != "chapter" && !model.missing.isEmpty { Text(model.missing).font(.caption).foregroundStyle(.orange).lineLimit(2) }
                     List {
                         ForEach($model.sources) { $s in
