@@ -333,31 +333,32 @@ def scan_sources(root, paths):
         sources.append(item)
     return {'root':str(root),'sources':assign_series(sources, parent_name=root.name)}
 
-def duplicate_check(names):
-    seen={}
-    for name in names:
-        # Case-insensitive Unicode-normalized collisions can lose a page on macOS.
-        import unicodedata
-        key=unicodedata.normalize('NFC',name).casefold()
-        if key in seen: raise ComicError(f'圖片檔名重複，無法安全扁平化：{seen[key]} / {name}')
-        seen[key]=name
+def flat_page_names(names):
+    # Inputs are already naturally sorted by full path. Renumber the whole
+    # volume on collision so the next chapter starts after the previous one.
+    keys = {unicodedata.normalize('NFC', name).casefold() for name in names}
+    if len(keys) == len(names):
+        return names
+    width = max(4, len(str(len(names))))
+    return [f'{i:0{width}d}{PurePosixPath(name).suffix}' for i, name in enumerate(names, 1)]
 
 def populate(source, directory, password=None):
     p=Path(source)
     info=describe(p,password)
     d=Path(directory)
     if p.is_dir():
-        entries=folder_images(p); duplicate_check([e.name for e in entries])
-        for item in entries: shutil.copyfile(item,d/item.name)
+        entries=folder_images(p)
+        names=flat_page_names([e.name for e in entries])
+        for item,name in zip(entries,names): shutil.copyfile(item,d/name)
     elif p.suffix.lower() in ZIP_EXTS:
         with zipfile.ZipFile(p) as z:
             entries=zip_entries(z)
             if entries:
-                duplicate_check([PurePosixPath(e.filename.replace('\\','/')).name for e in entries])
+                names=flat_page_names([PurePosixPath(e.filename.replace('\\','/')).name for e in entries])
                 pwd=zip_password(z,entries,password)
-                for item in entries:
+                for item,name in zip(entries,names):
                     try:
-                        with z.open(item,pwd=pwd) as a, (d/PurePosixPath(item.filename.replace('\\','/')).name).open('wb') as b: shutil.copyfileobj(a,b)
+                        with z.open(item,pwd=pwd) as a, (d/name).open('xb') as b: shutil.copyfileobj(a,b)
                     except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開圖片，請檢查密碼或加密格式。') from e
             else:
                 inner=nested_entry(z)
@@ -378,14 +379,19 @@ def populate(source, directory, password=None):
                 if (i+1)%25==0: print(f'正在轉換 PDF：{i+1}/{len(doc)}',file=sys.stderr,flush=True)
     elif p.suffix.lower() in {'.rar','.cbr'}:
         entries=rar_list(p,password)
-        names=[PurePosixPath(x.replace('\\','/')).name for x in entries]; duplicate_check(names)
+        # unrar p cannot distinguish two entries with the same full path.
+        if len(set(entries)) != len(entries):
+            raise ComicError('RAR 內有完全相同的圖片路徑，無法分別讀取。')
+        names=flat_page_names([PurePosixPath(x.replace('\\','/')).name for x in entries])
         for entry,name in zip(entries,names):
             # Extract to stdout rather than trusting archive paths on disk.
-            with (d/name).open('wb') as dest:
+            with (d/name).open('xb') as dest:
                 run([command('unrar'),'p','-inul','-p'+password if password else '-p-','--',str(p),entry],stdout=dest,stderr=subprocess.PIPE)
     else: raise ComicError('不支援的來源格式。')
     files=sorted((f for f in d.iterdir() if f.is_file()),key=lambda f:natural(f.name))
     if not files: raise ComicError('沒有可打包的圖片。')
+    if info.get('page_count') and len(files) != info['page_count']:
+        raise ComicError('整理後頁數與來源不符，已停止打包。')
     return files
 
 def preview(source,output,password=None, *, tail_only=False):
