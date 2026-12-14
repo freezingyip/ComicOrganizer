@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Identify one comic exclusively from its own copyright-page OCR.
+
+No filename or parent-folder text is used as title or volume evidence. An
+unclear or absent copyright page is returned as unidentified for manual review.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unicodedata
+
+import comic_backend
+import comic_ocr
+
+_ORIGINAL = re.compile(r'^\s*(?:原名|原著名|原書名|原书名)\s*[：:]')
+_DISALLOWED = re.compile(r'(?:https?://|www\.|電子書城|电子书城|版權所有|版权所有|出版日期|出版發行|發行所|出版社|ISBN|©|^譯者|^译者|^原作|^漫畫|^漫画|^作者|^角色原案)', re.I)
+
+
+def _rows(lines):
+    """Combine Vision boxes on a printed row while retaining their geometry."""
+    groups = []
+    for item in lines:
+        text = str(item.get('text', '')).strip()
+        if not text or not all(isinstance(item.get(k), (int, float)) for k in ('x', 'y', 'width', 'height')):
+            continue
+        best = None
+        for group in reversed(groups):
+            last = group[-1]
+            cy = item['y'] + item['height'] / 2
+            ly = last['y'] + last['height'] / 2
+            gap = item['x'] - (last['x'] + last['width'])
+            if abs(cy - ly) <= .5 * min(item['height'], last['height']) and -.005 <= gap <= .08:
+                best = group
+                break
+        if best is None:
+            groups.append([item])
+        else:
+            best.append(item)
+    rows = []
+    for group in groups:
+        ordered = sorted(group, key=lambda x: x['x'])
+        x = min(i['x'] for i in group)
+        y = min(i['y'] for i in group)
+        rows.append({'text': comic_ocr.cleanup(' '.join(i['text'] for i in ordered)), 'x': x, 'y': y,
+                     'width': max(i['x'] + i['width'] for i in group) - x,
+                     'height': max(i['y'] + i['height'] for i in group) - y})
+    return sorted(rows, key=lambda x: (-x['y'], x['x']))
+
+
+def _title_volume(lines, *, allow_author_anchor=False):
+    rows = _rows(lines)
+    original = next((i for i, row in enumerate(rows) if _ORIGINAL.match(row['text'])), None)
+    # Local works can print the numbered title directly above the author.
+    local = original is None and allow_author_anchor
+    if local:
+        original = next((i for i, row in enumerate(rows)
+                         if re.match(r'^作者\s*[：:]\s*\S', row['text'])), None)
+    if original is None or original == 0:
+        return '', None
+    anchor = rows[original]
+    selected = []
+    below = anchor
+    for row in reversed(rows[max(0, original - 3):original]):
+        t = row['text']
+        # Titles normally sit adjacent to the original-name line. Avoid
+        # including publisher branding, IDs, dates, or unrelated columns.
+        dy = row['y'] - below['y']
+        if dy <= 0 or dy > 2.4 * max(row['height'], below['height']) or abs(row['x'] - anchor['x']) > .16:
+            break
+        if _DISALLOWED.search(t) or re.fullmatch(r'[A-Z]{1,5}\d+[A-Z\d -]*', t, re.I) or re.fullmatch(r'\d{4}年.*', t):
+            break
+        selected.insert(0, t)
+        below = row
+    if not selected:
+        return '', None
+    # Preserve multi-line subtitles, and strip only a single, explicit volume
+    # marker from the last line. Never use the file name as evidence.
+    last = selected[-1]
+    normalized_last = unicodedata.normalize('NFKC', last)
+    volume = None
+    mid = list(re.finditer(r'[（(]\s*(\d{1,4})\s*[）)]', last))
+    if len(mid) == 1:
+        m = mid[0]
+        volume = str(int(m.group(1)))
+        last = (last[:m.start()] + ' ' + last[m.end():]).strip()
+    else:
+        end = re.search(r'(?:\b[Vv]ol(?:ume)?\.?\s*)?(\d{1,4})\s*[卷巻集冊]?\s*$', normalized_last)
+        if end:
+            volume = str(int(end.group(1)))
+            last = normalized_last[:end.start()].rstrip(' \t-–—')
+    selected[-1] = last
+    title = comic_ocr.cleanup(' '.join(x for x in selected if x))
+    if local and (not volume or volume == '0'):
+        return '', None
+    if len(title) < 2 or re.fullmatch(r'[-–—\d\s]+', title) or _DISALLOWED.search(title):
+        return '', None
+    return title, volume
+
+
+def _title_above_volume(lines):
+    """Read a title above a standalone volume on a Japanese-title colophon.
+
+    Some publishers list the localized title and volume at the top, put the
+    credits below, and print a separate 日文書名 label farther down. Only
+    consider a nearby sequence directly above a volume and before the credits;
+    caller also requires publisher and multiple credited creators.
+    """
+    rows = _rows(lines)
+    japanese = next((i for i, r in enumerate(rows)
+                     if re.match(r'^\s*日文書名\s*[：:]?\s*$', r['text'])), None)
+    if japanese is None:
+        return '', None
+    role = re.compile(r'^\s*(?:原作|漫畫|漫画|作畫|作画|作者|角色原案)\s*[：:/／]')
+    first_credit = next((i for i, r in enumerate(rows[:japanese]) if role.match(r['text'])), None)
+    if first_credit is None:
+        return '', None
+    numbers = [i for i, r in enumerate(rows[:first_credit])
+               if re.fullmatch(r'\d{1,4}', r['text']) and 0 < first_credit - i <= 3]
+    if len(numbers) != 1:
+        return '', None
+    index = numbers[0]
+    if index == 0:
+        return '', None
+    selected = []
+    below = rows[index]
+    for row in reversed(rows[max(0, index - 3):index]):
+        t = row['text']
+        dy = row['y'] - below['y']
+        # Typical title lines are tightly set; do not include logos or IDs.
+        if dy <= 0 or dy > 3.5 * max(row['height'], below['height']):
+            break
+        if _DISALLOWED.search(t) or re.search(r'(?:\d{4}年|初版|發行)', t):
+            break
+        if not re.search(r'[\u3040-\u30ff\u3400-\u9fff]', t):
+            break
+        selected.insert(0, t)
+        below = row
+    title = comic_ocr.cleanup(' '.join(selected))
+    return (title, str(int(rows[index]['text']))) if len(title) >= 4 else ('', None)
+
+
+def _comparable_title(title):
+    # Space, case and width vary in typesetting; preserve all meaningful title
+    # characters (including subtitles) to avoid merging unrelated series.
+    return ''.join(c for c in unicodedata.normalize('NFKC', title).casefold() if not c.isspace())
+
+
+def _subtitle_disagrees(lines, title):
+    """Flag a shared Latin subtitle marker with contradictory CJK glyphs.
+
+    Do not replace either reading or assume the original and translated title
+    are interchangeable: the user can inspect the colophon and decide.
+    """
+    marker = re.compile(r"(?i)\b([A-Za-z]{3,})\s+([\u3400-\u9fff])(?=\s*[-–—\d]|$)")
+    translated = {key.upper(): char for key, char in marker.findall(title)}
+    if not translated:
+        return False
+    for row in _rows(lines):
+        if not _ORIGINAL.match(row['text']):
+            continue
+        original = {key.upper(): char for key, char in marker.findall(row['text'])}
+        if any(key in original and original[key] != char for key, char in translated.items()):
+            return True
+    return False
+
+
+def identify_colophon(pages):
+    """Pick a single copyright page; don't combine evidence across pages."""
+    candidates = []
+    for page in pages:
+        seen = []
+        for p in page.get('passes', []):
+            if p.get('error'):
+                continue
+            lines = p.get('lines', [])
+            fields = comic_ocr._page_fields(lines)
+            all_text = ' '.join(str(line.get('text', '')) for line in lines)
+            local_credits = bool(fields['authors'] and fields['publishers']
+                                 and re.search(r'出版日期|出版年月|發行日期', all_text)
+                                 and re.search(r'ISBN|版權所有|版权所有|©', all_text, re.I))
+            title, volume = _title_volume(lines, allow_author_anchor=local_credits)
+            if not title and fields['publishers'] and len(fields['authors']) >= 2:
+                title, volume = _title_above_volume(lines)
+            # Require publication evidence on the same page as the title.
+            copyright_indicator = bool(re.search(r'ISBN|版權所有|版权所有|©|原作|漫畫|漫画|作者|監修', all_text, re.I))
+            if title and fields['publishers'] and copyright_indicator:
+                seen.append({'title': title, 'volume': volume, 'fields': fields, 'subtitle_conflict': _subtitle_disagrees(lines, title)})
+        if not seen:
+            continue
+        title_keys = {_comparable_title(i['title']) for i in seen}
+        volumes = {i['volume'] for i in seen if i['volume'] is not None}
+        if len(title_keys) != 1 or len(volumes) > 1 or any(i['subtitle_conflict'] for i in seen):
+            candidates.append({'conflict': True, 'page': page, 'seen': seen})
+            continue
+        candidates.append({'conflict': False, 'page': page, 'seen': seen})
+    if not candidates:
+        return {'identified': False, 'confidence': 'none', 'title': '', 'volume': None,
+                'authors': [], 'publisher': '', 'evidence_page': None,
+                'warnings': ['未能從版權頁確認系列；請手動核對。']}
+    if any(x['conflict'] for x in candidates):
+        return {'identified': False, 'confidence': 'uncertain', 'title': '', 'volume': None,
+                'authors': [], 'publisher': '', 'evidence_page': None,
+                'warnings': ['版權頁書名或原名辨識有歧義；請手動核對系列。']}
+    titles = {_comparable_title(x['seen'][0]['title']) for x in candidates}
+    volumes = {x['seen'][0]['volume'] for x in candidates if x['seen'][0]['volume'] is not None}
+    if len(titles) != 1 or len(volumes) > 1:
+        return {'identified': False, 'confidence': 'uncertain', 'title': '', 'volume': None,
+                'authors': [], 'publisher': '', 'evidence_page': None,
+                'warnings': ['找到多個不一致的版權頁；請手動核對系列。']}
+    chosen = candidates[0]
+    entry = chosen['seen'][0]
+    page = chosen['page']
+    meta, warnings = comic_ocr.parse_pages([page])
+    # This page's general metadata parser may return just the final line of a
+    # wrapped title; use only the complete geometry-aware title above.
+    warnings = [w for w in warnings if not w.startswith('書名辨識結果不一致') and not w.startswith('未能確認書名')]
+    authors = meta['authors']
+    if not any(a.get('role') == '原作' for a in authors):
+        # On editions using 作者 + 漫畫, place the writer first.
+        authors = sorted(authors, key=lambda a: 0 if a.get('role') == '作者' else 1)
+    return {'identified': True, 'confidence': 'high', 'title': entry['title'], 'volume': entry['volume'],
+            'authors': authors, 'publisher': meta['publisher'], 'evidence_page': page.get('label'),
+            'warnings': warnings}
+
+
+def identify(source, password=None, output=None, evidence_only=False):
+    # The caller can retain previews in its own per-source temp directory for
+    # the GUI. Without --output, clean up temporary images automatically.
+    context = nullcontext(str(output)) if output else tempfile.TemporaryDirectory(prefix='comic-identify-')
+    with context as tmp:
+        info = comic_backend.preview(source, tmp, password=password, tail_only=True)
+        preview_pages = info.get('pages', [])
+        # OCR starts at the very last page and works backwards, checking at
+        # most seven. The first/cover page is included only for short books.
+        checked = []
+        def retained_pages():
+            if not output:
+                return []
+            if not evidence_only:
+                return preview_pages
+            keep_paths = {p['path'] for p in checked}
+            for page in preview_pages:
+                if page['path'] not in keep_paths:
+                    Path(page['path']).unlink(missing_ok=True)
+            # Present pages in their normal reading order for the GUI.
+            return [p for p in preview_pages if p['path'] in keep_paths]
+        errors = []
+        uncertain = []
+        for candidate in reversed(preview_pages):
+            checked.append(candidate)
+            try:
+                result = comic_ocr.recognize([candidate['path']])
+                page = result['pages'][0]
+                page['label'] = candidate.get('label')
+                identified = identify_colophon([page])
+            except Exception as exc:
+                errors.append(str(exc))
+                continue
+            if identified['identified']:
+                if uncertain:
+                    identified['warnings'].append('較後頁面有辨識歧義，請核對版權頁。')
+                identified['preview_pages'] = retained_pages()
+                identified['evidence_path'] = candidate['path'] if output else None
+                identified['pages_checked'] = len(checked)
+                identified['pages_available'] = len(preview_pages)
+                return identified
+            if identified['confidence'] == 'uncertain':
+                uncertain.extend(identified.get('warnings', []))
+            errors.extend(str(p.get('error')) for p in page.get('passes', []) if p.get('error'))
+        result = {'identified': False, 'confidence': 'uncertain' if uncertain else 'none', 'title': '', 'volume': None,
+                  'authors': [], 'publisher': '', 'evidence_page': None,
+                  'warnings': ['未能從版權頁確認系列；請手動核對。']}
+        if uncertain:
+            result['warnings'].extend(dict.fromkeys(uncertain))
+        if errors:
+            result['warnings'].append('本機文字辨識錯誤：' + ' / '.join(dict.fromkeys(errors[:2])))
+        result['preview_pages'] = retained_pages()
+        result['evidence_path'] = None
+        result['pages_checked'] = len(checked)
+        result['pages_available'] = len(preview_pages)
+        # A failed OCR pass is not evidence that the page lacks a colophon.
+        # Keep that case separate from successfully checking all candidates.
+        result['fallback_eligible'] = bool(preview_pages) and not errors
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description='在本機從版權頁辨識系列')
+    parser.add_argument('source')
+    parser.add_argument('--password')
+    parser.add_argument('--output', help='保留版權頁預覽的資料夾')
+    parser.add_argument('--evidence-only', action='store_true', help='只保留用作判斷的候選頁')
+    args = parser.parse_args()
+    try:
+        result = identify(args.source, args.password, args.output, args.evidence_only)
+        print(json.dumps({'ok': True, **result}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({'ok': False, 'identified': False, 'error': str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

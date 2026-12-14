@@ -1,0 +1,11 @@
+.build/
+dist/
+*.app/
+__pycache__/
+.DS_Store
+baozi-android/
+baozi-reader/
+mihon-upstream/
+*.pem
+*.key
+.env*
