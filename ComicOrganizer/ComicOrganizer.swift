@@ -329,6 +329,12 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
             recognize(first)
         }
     }
+    func missingVolumes(_ group: [Source]) -> String {
+        let volumes = Set(group.compactMap { Int($0.volume) }.filter { $0 > 0 })
+        guard let maxVol = volumes.max(), maxVol <= 200 else { return "" }
+        let absent = (1...maxVol).filter { !volumes.contains($0) }
+        return absent.isEmpty ? "" : "此系列未找到卷號：" + absent.map { String(format:"%02d",$0) }.joined(separator:", ") + "（以目前來源判斷）"
+    }
     func moveSource(_ source: Source, to targetKey: String, manual: Bool = true) {
         guard !busy, !selectedSeries.isEmpty, targetKey != selectedSeries,
               var destination = seriesStates[targetKey], let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
@@ -343,12 +349,6 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
             if matching.count > 1 { for i in matching { destination.sources[i].chosen = false } }
         }
         destination.sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        func missingVolumes(_ group: [Source]) -> String {
-            let volumes = Set(group.compactMap { Int($0.volume) }.filter { $0 > 0 })
-            guard let maxVol = volumes.max(), maxVol <= 200 else { return "" }
-            let absent = (1...maxVol).filter { !volumes.contains($0) }
-            return absent.isEmpty ? "" : "此系列未找到卷號：" + absent.map { String(format:"%02d",$0) }.joined(separator:", ") + "（以目前來源判斷）"
-        }
         destination.missing = missingVolumes(destination.sources)
         seriesStates[targetKey] = destination
         let oldKey = selectedSeries
@@ -374,7 +374,9 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
         target.sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         let byNumber = Dictionary(grouping: target.sources.indices.filter { !target.sources[$0].volume.isEmpty }, by: { target.sources[$0].volume })
         for duplicates in byNumber.values where duplicates.count > 1 { for i in duplicates { target.sources[i].chosen = false } }
-        target.filenameWarnings.append("已手動合併系列，請核對書名、作者與卷數。")
+        target.missing = missingVolumes(target.sources)
+        let notice = "已手動合併系列，請核對書名、作者與卷數。"
+        if !target.filenameWarnings.contains(notice) { target.filenameWarnings.append(notice) }
         target.metadataWarnings = target.filenameWarnings
         seriesStates[targetKey] = target
         seriesStates.removeValue(forKey: oldKey)
@@ -750,26 +752,48 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
         }
         return key
     }
+    func selectionKey(_ source: Source) -> String? {
+        numberKind == "chapter" ? chapterKey(source.volume) :
+            Int(source.volume).flatMap { $0 > 0 ? String($0) : nil }
+    }
+    var numberGroups: [String: [Int]] {
+        var groups: [String: [Int]] = [:]
+        for (i, source) in sources.enumerated() {
+            if let key = selectionKey(source) { groups[key, default: []].append(i) }
+        }
+        return groups
+    }
+    var duplicateSummary: String {
+        let duplicates = numberGroups.filter { $0.value.count > 1 }
+        guard !duplicates.isEmpty else { return "" }
+        let pending = duplicates.keys.filter { key in
+            duplicates[key]!.filter { sources[$0].chosen }.count != 1
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let summary = "共 \(duplicates.count) 個重複編號"
+        return pending.isEmpty ? summary + "，已各選一份。" :
+            summary + "，待選：" + pending.joined(separator: "、") + "。每個編號請選一份。"
+    }
+    func setChosen(_ id: UUID, _ chosen: Bool) {
+        guard !busy, let index = sources.firstIndex(where: { $0.id == id }) else { return }
+        var updated = sources
+        if chosen, let key = selectionKey(updated[index]) {
+            for i in updated.indices where selectionKey(updated[i]) == key { updated[i].chosen = false }
+        }
+        updated[index].chosen = chosen
+        sources = updated
+        status = "已選取 \(updated.filter(\.chosen).count) 個來源。"
+    }
     func selectAllSources() {
         guard !busy else { return }
-        var groups: [String: [Int]] = [:]
+        let groups = numberGroups
         var updated = sources
-        for (i, source) in sources.enumerated() {
-            let key = numberKind == "chapter" ? chapterKey(source.volume) :
-                Int(source.volume).flatMap { $0 > 0 ? String($0) : nil }
-            if let key { groups[key, default: []].append(i) }
-        }
-        var unresolved = 0
         for indices in groups.values {
             if indices.count == 1, let i = indices.first {
                 if updated[i].error == nil { updated[i].chosen = true }
-            } else if indices.filter({ updated[$0].chosen }).count != 1 {
-                unresolved += 1
             }
         }
         sources = updated
         var message = "已選取 \(updated.filter(\.chosen).count) 個來源。"
-        if unresolved > 0 { message += "有 \(unresolved) 個重複編號，請各選一個來源。" }
         if groups.values.reduce(0, { $0 + $1.count }) < sources.count || sources.contains(where: { $0.error != nil }) {
             message += "請檢查編號或讀取有問題的來源。"
         }
@@ -893,12 +917,19 @@ struct ContentView: View {
                         Text("已選 \(model.sources.filter(\.chosen).count) / \(model.sources.count)").monospacedDigit().foregroundStyle(.secondary)
                     }.disabled(model.busy || model.sources.isEmpty)
                     Text("全選包含目前系列的 RAR。重複編號請自行選擇一個來源。").font(.caption).foregroundStyle(.secondary)
-                    if model.numberKind != "chapter" && !model.missing.isEmpty { Text(model.missing).font(.caption).foregroundStyle(.orange).lineLimit(2) }
+                    let duplicates = model.numberGroups.filter { $0.value.count > 1 }
+                    if !duplicates.isEmpty { Text(model.duplicateSummary).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                    let missing = model.missingVolumes(model.sources)
+                    if model.numberKind != "chapter" && !missing.isEmpty { Text(missing).font(.caption).foregroundStyle(.orange).lineLimit(2) }
                     List {
                         ForEach($model.sources) { $s in
                             HStack(alignment:.center) {
-                                Toggle("",isOn:$s.chosen).labelsHidden().disabled(model.busy)
+                                Toggle("",isOn:Binding(get: { s.chosen }, set: { model.setChosen(s.id, $0) })).labelsHidden().disabled(model.busy)
                                 VStack(alignment:.leading) {
+                                    if let key = model.selectionKey(s), let indices = duplicates[key] {
+                                        let other = indices.first { model.sources[$0].chosen }
+                                        Text(s.chosen ? "同編號 · 已選此份" : (other.map { "同編號已選 " + model.sources[$0].kind + "，勾選可切換" } ?? "同編號有 \(indices.count) 份，請選一份")).font(.caption).foregroundStyle(Color.accentColor)
+                                    }
                                     Text(s.name).lineLimit(2).textSelection(.enabled)
                                     Text("\(s.kind) · \(s.count.map { "\($0) 頁" } ?? "頁數待確認")\(s.encrypted ? " · 需要密碼" : "")\(s.error.map { " · \($0)" } ?? "")").font(.caption).foregroundStyle(.secondary)
                                     if s.kind != "folder" { SecureField("密碼（需要時填寫）",text:$s.password).textFieldStyle(.roundedBorder).frame(maxWidth:180) }

@@ -66,7 +66,13 @@ class SeriesGuiTests(unittest.TestCase):
                 precondition(m.sources.filter { $0.chosen }.count == 2)
                 let rar = m.sources.firstIndex { $0.kind == "rar" }!
                 m.sources[rar].volume = "02"
-                m.sources[rar].chosen = true
+                precondition(m.duplicateSummary.contains("待選：2"))
+                m.setChosen(m.sources[rar].id, true)
+                precondition(m.duplicateSummary.contains("已各選一份"))
+                let zip = m.sources.first { $0.volume == "2" }!
+                m.setChosen(zip.id, true)
+                precondition(!m.sources[rar].chosen)
+                m.setChosen(m.sources[rar].id, true)
                 m.selectAllSources()
                 precondition(m.sources[rar].chosen && m.sources.filter { $0.chosen }.count == 3)
                 m.switchSeries(second, autoRecognize:false)
