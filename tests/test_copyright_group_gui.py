@@ -107,7 +107,7 @@ class CopyrightGroupingGuiTests(unittest.TestCase):
                 if os.path.basename(sys.argv[1]) == 'B' and '--password' not in sys.argv:
                     out={'ok':True,'identified':False,'confidence':'none','title':'','warnings':[]}
                 else:
-                    out={'ok':True,'identified':True,'confidence':'high','title':'BLUE LOCK 藍色監獄','volume':'37','authors':[],'publisher':'東立','warnings':[],'evidence_page':'page','preview_pages':[]}
+                    out={'ok':True,'identified':True,'confidence':'high','title':'BLUE LOCK 藍色監獄','volume':'37','authors':[],'publisher':'東立','warnings':[],'evidence_page':'page','preview_pages':[{'path':'/tmp/no-such-preview.png','label':'page'}]}
                 print(json.dumps(out,ensure_ascii=False))
             '''))
             source=(ROOT/'ComicOrganizer/ComicOrganizer.swift').read_text().replace('@main struct ComicOrganizerApp:', 'struct ComicOrganizerApp:')

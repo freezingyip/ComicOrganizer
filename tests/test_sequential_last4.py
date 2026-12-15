@@ -9,7 +9,7 @@ import comic_backend
 import comic_identify
 
 
-class LastSevenTests(unittest.TestCase):
+class LastFourTests(unittest.TestCase):
     def test_epub_preview_follows_spine_even_when_last_image_sorts_first(self):
         with tempfile.TemporaryDirectory() as tmp:
             book = Path(tmp) / 'book.epub'
@@ -23,24 +23,24 @@ class LastSevenTests(unittest.TestCase):
                     manifest.append(f'<item id="p{n}" href="xhtml/{n}.xhtml"/>')
                     spine.append(f'<itemref idref="p{n}"/>')
                 z.writestr('item/book.opf', '<package xmlns="http://www.idpf.org/2007/opf"><manifest>' + ''.join(manifest) + '</manifest><spine>' + ''.join(spine) + '</spine></package>')
-            for tail, first in [(True, 'img3.jpg'), (False, 'img0.jpg')]:
+            for tail, first in [(True, 'img6.jpg'), (False, 'img0.jpg')]:
                 pages = comic_backend.preview(book, Path(tmp)/'out', tail_only=tail)['pages']
-                self.assertEqual([p['label'] for p in pages], [first] + [f'img{n}.jpg' for n in range(4,9)] + ['i-colophon.jpg'])
+                self.assertEqual([p['label'] for p in pages], [first] + [f'img{n}.jpg' for n in range(7 if tail else 4,9)] + ['i-colophon.jpg'])
 
-    def test_tail_only_picks_last_seven_and_excludes_earlier_cover(self):
+    def test_tail_only_picks_last_four_and_excludes_earlier_cover(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'book'; root.mkdir()
             for n in range(1, 11):
                 (root / f'{n:02}.jpg').write_bytes(b'image')
             result = comic_backend.preview(root, Path(tmp) / 'out', tail_only=True)
-            self.assertEqual([p['label'] for p in result['pages']], [f'{n:02}.jpg' for n in range(4, 11)])
+            self.assertEqual([p['label'] for p in result['pages']], [f'{n:02}.jpg' for n in range(7, 11)])
             normal = comic_backend.preview(root, Path(tmp) / 'normal')
             self.assertEqual(normal['pages'][0]['label'], '01.jpg')
 
     def test_last_first_continue_through_ambiguity_and_error_until_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            paths = [folder / f'page-{i}.jpg' for i in range(1, 8)]
+            paths = [folder / f'page-{i}.jpg' for i in range(4, 8)]
             for path in paths: path.write_bytes(b'image')
             previews = {'pages': [{'path': str(path), 'label': path.name} for path in paths]}
             examined = []
@@ -51,25 +51,25 @@ class LastSevenTests(unittest.TestCase):
             def identify(pages):
                 label = pages[0]['label']
                 if label == 'page-7.jpg': return {'identified': False, 'confidence': 'uncertain', 'warnings': ['有歧義']}
-                if label == 'page-3.jpg': return {'identified': True, 'confidence': 'high', 'title': '作品', 'volume': '1', 'warnings': []}
+                if label == 'page-5.jpg': return {'identified': True, 'confidence': 'high', 'title': '作品', 'volume': '1', 'warnings': []}
                 return {'identified': False, 'confidence': 'none', 'warnings': []}
             with patch.object(comic_identify.comic_backend, 'preview', return_value=previews) as preview, \
                  patch.object(comic_identify.comic_ocr, 'recognize', side_effect=recognize), \
                  patch.object(comic_identify, 'identify_colophon', side_effect=identify):
                 result = comic_identify.identify('/book', output=tmp, evidence_only=True)
-            self.assertEqual(examined, ['page-7.jpg', 'page-6.jpg', 'page-5.jpg', 'page-4.jpg', 'page-3.jpg'])
-            self.assertEqual(result['pages_checked'], 5)
-            self.assertEqual(result['pages_available'], 7)
+            self.assertEqual(examined, ['page-7.jpg', 'page-6.jpg', 'page-5.jpg'])
+            self.assertEqual(result['pages_checked'], 3)
+            self.assertEqual(result['pages_available'], 4)
             self.assertEqual(result['evidence_page'] if 'evidence_page' in result else None, None)
-            self.assertEqual(result['evidence_path'], str(paths[2]))
-            self.assertEqual([p['label'] for p in result['preview_pages']], [f'page-{n}.jpg' for n in range(3, 8)])
+            self.assertEqual(result['evidence_path'], str(paths[1]))
+            self.assertEqual([p['label'] for p in result['preview_pages']], [f'page-{n}.jpg' for n in range(5, 8)])
             self.assertTrue(any('歧義' in w for w in result['warnings']))
             self.assertFalse(paths[0].exists())
             preview.assert_called_once_with('/book', tmp, password=None, tail_only=True)
 
-    def test_seven_failures_do_not_claim_identification(self):
+    def test_four_failures_do_not_claim_identification(self):
         with tempfile.TemporaryDirectory() as tmp:
-            paths = [Path(tmp) / f'{n}.jpg' for n in range(7)]
+            paths = [Path(tmp) / f'{n}.jpg' for n in range(4)]
             for path in paths: path.write_bytes(b'image')
             previews = {'pages': [{'path': str(p), 'label': p.name} for p in paths]}
             with patch.object(comic_identify.comic_backend, 'preview', return_value=previews), \
@@ -77,8 +77,8 @@ class LastSevenTests(unittest.TestCase):
                 result = comic_identify.identify('/book', output=tmp, evidence_only=True)
             self.assertFalse(result['identified'])
             self.assertTrue(result['fallback_eligible'])
-            self.assertEqual((result['pages_checked'], result['pages_available']), (7, 7))
-            self.assertEqual(len(result['preview_pages']), 7)
+            self.assertEqual((result['pages_checked'], result['pages_available']), (4, 4))
+            self.assertEqual(len(result['preview_pages']), 4)
             self.assertTrue(all(p.exists() for p in paths))
 
     def test_ocr_error_does_not_enable_filename_fallback(self):
@@ -88,6 +88,15 @@ class LastSevenTests(unittest.TestCase):
             result = comic_identify.identify('/book')
         self.assertFalse(result['identified'])
         self.assertFalse(result['fallback_eligible'])
+
+    def test_parenthesized_original_excludes_imprint(self):
+        for label in ('（原著名：原題）', '(原書名: 原題)'):
+            lines = [{'text': t, 'x': .16, 'width': .5, 'height': .02, 'y': .85 - n*.03}
+                     for n,t in enumerate(['Kadokawa Comics Boy Series', '作品外傳 3', label,
+                                          '漫畫：乙', '原作：甲', '發行所：台灣角川股份有限公司'])]
+            result = comic_identify.identify_colophon([{'passes':[{'lines':lines}]}])
+            self.assertEqual((result['title'],result['volume'],result['publisher']), ('作品外傳','3','台灣角川'))
+            self.assertEqual([a['name'] for a in result['authors']], ['甲','乙'])
 
     def test_short_work_checks_every_page(self):
         with tempfile.TemporaryDirectory() as tmp:

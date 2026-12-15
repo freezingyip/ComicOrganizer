@@ -18,7 +18,7 @@ import unicodedata
 import comic_backend
 import comic_ocr
 
-_ORIGINAL = re.compile(r'^\s*(?:原名|原著名|原書名|原书名)\s*[：:]')
+_ORIGINAL = comic_ocr.ORIGINAL_LABEL
 _DISALLOWED = re.compile(r'(?:https?://|www\.|電子書城|电子书城|版權所有|版权所有|出版日期|出版發行|發行所|出版社|ISBN|©|^譯者|^译者|^原作|^漫畫|^漫画|^作者|^角色原案)', re.I)
 
 
@@ -72,6 +72,8 @@ def _title_volume(lines, *, allow_author_anchor=False):
         # including publisher branding, IDs, dates, or unrelated columns.
         dy = row['y'] - below['y']
         if dy <= 0 or dy > 2.4 * max(row['height'], below['height']) or abs(row['x'] - anchor['x']) > .16:
+            break
+        if re.search(r'\bComics\b.*\bSeries$', t, re.I):
             break
         if _DISALLOWED.search(t) or re.fullmatch(r'[A-Z]{1,5}\d+[A-Z\d -]*', t, re.I) or re.fullmatch(r'\d{4}年.*', t):
             break
@@ -240,7 +242,7 @@ def identify(source, password=None, output=None, evidence_only=False):
         info = comic_backend.preview(source, tmp, password=password, tail_only=True)
         preview_pages = info.get('pages', [])
         # OCR starts at the very last page and works backwards, checking at
-        # most seven. The first/cover page is included only for short books.
+        # most four. The first/cover page is included only for short books.
         checked = []
         def retained_pages():
             if not output:

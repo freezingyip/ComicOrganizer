@@ -19,6 +19,7 @@ import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
 
+OCR_PAGE_LIMIT = 4
 IMAGE_EXTS={'.jpg','.jpeg','.png','.webp','.gif','.bmp','.avif'}
 ZIP_EXTS={'.zip','.cbz','.epub'}
 SOURCE_EXTS=ZIP_EXTS|{'.pdf','.rar','.cbr'}
@@ -298,7 +299,7 @@ def epub_preview_entries(z, items, pwd, tail_only):
             image = page(name)
             if image is not None:
                 pages.append(image)
-                if len(pages) == (7 if tail_only else 6):
+                if len(pages) == (OCR_PAGE_LIMIT if tail_only else 6):
                     break
         pages.reverse()
         if not tail_only and spine:
@@ -481,9 +482,9 @@ def preview(source,output,password=None, *, tail_only=False):
     if info['page_count'] == 0: raise ComicError('找不到可預覽的圖片。')
     result=[]
     def chosen_indices(count):
-        # Identification examines the final seven in reverse order. Keep the
+        # Identification examines the final four in reverse order. Keep the
         # existing cover-plus-tail selection for ordinary preview callers.
-        if tail_only: return list(range(max(0,count-7), count))
+        if tail_only: return list(range(max(0,count-OCR_PAGE_LIMIT), count))
         return sorted(set([0]+list(range(max(0,count-6),count))))
     def add(label, ext, data):
         target=out/f'preview-{len(result):02}{ext}'

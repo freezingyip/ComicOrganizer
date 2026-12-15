@@ -20,6 +20,7 @@ import tempfile
 import unicodedata
 
 ROOT = Path(__file__).resolve().parent
+ORIGINAL_LABEL = re.compile(r"^\s*[(（]?\s*(?:原名|原著名|原書名|原书名)\s*[：:]")
 ROLE_ORDER = ("原作", "漫畫", "角色原案", "作者")
 ROLE_PATTERN = re.compile(r"^[\s■□●▪◆◇・]*((?:角色原案|角色設計|原作|漫畫|漫画|作畫|作画|作\s*者|著\s*者))(?:(?:\s*[：:/／]\s*)|\s+)(.+?)\s*$")
 # A colophon may combine credits on one line, such as
@@ -149,7 +150,7 @@ def _page_fields(lines: list[dict]) -> dict:
             if val:
                 publishers.append(val)
         # Usually a printed book title appears immediately above 原名/原著名.
-        if not title and re.match(r"^(原名|原著名|原書名|原书名)\s*[：:]", text) and i:
+        if not title and ORIGINAL_LABEL.match(text) and i:
             candidate = texts[i-1]
             if len(candidate) > 1 and not re.search(r"(?:https?://|www\.|電子書城|版權|出版|日期)", candidate, re.I):
                 title = cleanup(re.sub(r"\s*(?:Vol\.?\s*)?\d+\s*$", "", candidate, flags=re.I))

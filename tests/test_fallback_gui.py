@@ -31,8 +31,8 @@ class FilenameFallbackTests(unittest.TestCase):
                 elif '錯誤推測' in name:
                     print(json.dumps({'ok':False,'error':'讀取失敗'},ensure_ascii=False)); sys.exit(1)
                 else:
-                    result={'ok':True,'identified':False,'confidence':'none','title':'','pages_checked':7,
-                            'pages_available':7,'fallback_eligible':True,'warnings':[],'preview_pages':[]}
+                    result={'ok':True,'identified':False,'confidence':'none','title':'','pages_checked':4,
+                            'pages_available':4,'fallback_eligible':True,'warnings':[],'preview_pages':[]}
                 print(json.dumps(result,ensure_ascii=False))
             '''))
             source=(ROOT/'ComicOrganizer/ComicOrganizer.swift').read_text().replace('@main struct ComicOrganizerApp:', 'struct ComicOrganizerApp:')
@@ -75,7 +75,7 @@ class FilenameFallbackTests(unittest.TestCase):
                    'page_count':7, 'error':None, 'encrypted':True}
             payload = json.dumps({'ok':True,'sources':[row]}, ensure_ascii=False)
             (d/'comic_backend.py').write_text("import json,sys\nprint("+repr(payload)+" if sys.argv[1]=='scan' else json.dumps({'ok':True,'pages':[{'path':'/tmp/no-such-preview.png','label':'page'}]}))\n")
-            (d/'comic_identify.py').write_text("import json\nprint(json.dumps({'ok':True,'identified':False,'confidence':'none','title':'','pages_checked':7,'pages_available':7,'fallback_eligible':True,'warnings':[],'preview_pages':[]}))\n")
+            (d/'comic_identify.py').write_text("import json\nprint(json.dumps({'ok':True,'identified':False,'confidence':'none','title':'','pages_checked':4,'pages_available':4,'fallback_eligible':True,'warnings':[],'preview_pages':[{'path':'/tmp/no-such-preview.png','label':'page'}]}))\n")
             source=(ROOT/'ComicOrganizer/ComicOrganizer.swift').read_text().replace('@main struct ComicOrganizerApp:', 'struct ComicOrganizerApp:')
             source += textwrap.dedent('''
             @main struct RetryFallback {

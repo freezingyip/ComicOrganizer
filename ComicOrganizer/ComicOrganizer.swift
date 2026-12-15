@@ -658,24 +658,18 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
     func recognize(_ source: Source) {
         guard !busy else { return }
         busy = true; recognitionAttempted = true; selectedSource = source.id; status = "正在擷取並辨識版權頁…"
-        let py = python; let backend = resources.appendingPathComponent("comic_backend.py").path
+        let py = python
         let identify = resources.appendingPathComponent("comic_identify.py").path
         let initialTitle = title, initialAuthors = authors, initialPublisher = publisher
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("comic-organizer-preview-\(UUID().uuidString)").path
-        var previewArgs = [backend, "preview", source.path, "--output", dir]
-        var identifyArgs = [identify, source.path]
-        if !source.password.isEmpty { previewArgs += ["--password", source.password]; identifyArgs += ["--password", source.password] }
+        var identifyArgs = [identify, source.path, "--output", dir]
+        if !source.password.isEmpty { identifyArgs += ["--password", source.password] }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let previewResult = try Self.run(py, previewArgs)
-                let pages = previewResult["pages"] as? [[String: Any]] ?? []
+                let result = try Self.run(py, identifyArgs)
+                let pages = result["preview_pages"] as? [[String: Any]] ?? []
                 let paths = pages.compactMap { $0["path"] as? String }
                 guard !paths.isEmpty else { throw NSError(domain:"ComicOrganizer",code:3,userInfo:[NSLocalizedDescriptionKey:"沒有可供辨識的頁面"]) }
-                DispatchQueue.main.async {
-                    self.previewPaths = paths; self.previewIndex = paths.count - 1
-                    self.preview = NSImage(contentsOfFile: paths[paths.count - 1])
-                }
-                let result = try Self.run(py, identifyArgs)
                 let recognized = (result["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let identified = (result["identified"] as? Bool ?? false) && (result["confidence"] as? String ?? "") == "high" && !recognized.isEmpty
                 let auth = (result["authors"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: "×")
