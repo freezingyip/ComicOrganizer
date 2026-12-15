@@ -26,6 +26,22 @@ def page(title_lines, volume_label='原名：ブルーロック', *, publisher='
 
 
 class ColophonIdentificationTests(unittest.TestCase):
+    def test_digital_colophon_without_explicit_publisher(self):
+        p = page(['通靈童子 紅 1'], volume_label='原名：SHAMAN KING レッドクリムゾン1',
+                 publisher='上線日期：2020年10月13日', creators=['作者：武井宏之', '漫畫：JET 草村'])
+        result = ci.identify_colophon([p])
+        self.assertTrue(result['identified'])
+        self.assertEqual((result['volume'], result['publisher']), ('1', '東立'))
+        self.assertEqual([a['name'] for a in result['authors']], ['武井宏之', 'JET 草村'])
+        self.assertTrue(any('品牌推測' in w for w in result['warnings']))
+        lines = p['passes'][0]['lines']
+        with patch.dict(lines[0], text=''):
+            unbranded = ci.identify_colophon([p])
+            self.assertTrue(unbranded['identified'])
+            self.assertEqual(unbranded['publisher'], '')
+        with patch.dict(lines[-1], text='新書推介'):
+            self.assertFalse(ci.identify_colophon([p])['identified'])
+
     def test_numbered_local_title_directly_above_author(self):
         rows = [line(t, .65 - n * .05) for n, t in enumerate([
             '火鳳燎原82', '作者：陳某', '發行所：東立出版社有限公司',

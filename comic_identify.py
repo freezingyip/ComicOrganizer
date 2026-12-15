@@ -181,15 +181,18 @@ def identify_colophon(pages):
             lines = p.get('lines', [])
             fields = comic_ocr._page_fields(lines)
             all_text = ' '.join(str(line.get('text', '')) for line in lines)
-            local_credits = bool(fields['authors'] and fields['publishers']
-                                 and re.search(r'出版日期|出版年月|發行日期', all_text)
+            # Digital editions can omit the publisher line. Confirm the page
+            # independently of the brand used to suggest the publisher.
+            dated_credits = bool(fields['authors']
+                                 and re.search(r'(?:出版日期|出版年月|發行日期|上線日期|上线日期)\s*[：:]?\s*\d{4}', all_text)
                                  and re.search(r'ISBN|版權所有|版权所有|©', all_text, re.I))
+            local_credits = bool(dated_credits and fields['publishers'])
             title, volume = _title_volume(lines, allow_author_anchor=local_credits)
-            if not title and fields['publishers'] and len(fields['authors']) >= 2:
+            if not title and (fields['publishers'] or dated_credits) and len(fields['authors']) >= 2:
                 title, volume = _title_above_volume(lines)
             # Require publication evidence on the same page as the title.
             copyright_indicator = bool(re.search(r'ISBN|版權所有|版权所有|©|原作|漫畫|漫画|作者|監修', all_text, re.I))
-            if title and fields['publishers'] and copyright_indicator:
+            if title and ((fields['publishers'] and copyright_indicator) or dated_credits):
                 seen.append({'title': title, 'volume': volume, 'fields': fields, 'subtitle_conflict': _subtitle_disagrees(lines, title)})
         if not seen:
             continue
