@@ -200,6 +200,15 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
     @Published var numberKind = "volume"
     @Published var status = "拖入漫畫檔案或資料夾，或按「選擇檔案或資料夾」開始。"
     @Published var busy = false
+    @Published private(set) var packState = ""
+    private var packControl: URL?
+    func changePackState(_ next: String) {
+        guard let file = packControl, packState != "cancel" else { return }
+        do {
+            try Data(next.utf8).write(to: file, options: .atomic)
+            packState = next
+        } catch { status = "無法變更處理狀態：\(error.localizedDescription)" }
+    }
     @Published var identifying = false
     private var scanControl: ScanControl?
     @Published var preview: NSImage?
@@ -855,21 +864,37 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
         }
         guard !jobs.isEmpty else { status = "沒有需要處理的來源。"; return }
         let unit = numberKind == "chapter" ? "話" : "卷"
+        let control = FileManager.default.temporaryDirectory.appendingPathComponent("comic-batch-\(UUID().uuidString)")
+        do { try Data("run".utf8).write(to: control, options: .withoutOverwriting) }
+        catch { status = "無法建立處理工作：\(error.localizedDescription)"; return }
+        packControl = control; packState = "run"
         busy = true; results = []; let py = python; let backend = resources.appendingPathComponent("comic_backend.py").path
         DispatchQueue.global(qos:.userInitiated).async {
             var completed = 0
+            func cancelled() -> Bool {
+                (try? String(contentsOf: control, encoding: .utf8)) == "cancel"
+            }
             for (index,job) in jobs.enumerated() {
+                if cancelled() { break }
                 DispatchQueue.main.async { self.status = "正在處理 \(index + 1)/\(jobs.count)：\(job.source.name)" }
-                var args = [backend,"pack",job.source.path,"--destination",job.destination]
+                var args = [backend,"pack",job.source.path,"--destination",job.destination,"--control",control.path]
                 if !job.source.password.isEmpty { args += ["--password",job.source.password] }
                 if job.overwrite { args.append("--overwrite") }
                 do {
                     let result = try Self.run(py,args); completed += 1
                     let pages = result["page_count"] as? Int ?? 0
                     DispatchQueue.main.async { self.results.append("完成：\(URL(fileURLWithPath:job.destination).lastPathComponent)（\(pages) 頁）") }
-                } catch { DispatchQueue.main.async { self.results.append("失敗：\(job.source.name) — \(error.localizedDescription)") } }
+                } catch {
+                    if cancelled() { break }
+                    DispatchQueue.main.async { self.results.append("失敗：\(job.source.name) — \(error.localizedDescription)") } }
             }
-            DispatchQueue.main.async { self.busy = false; self.status = "處理完成：\(completed)/\(jobs.count) \(unit)成功。請查看下方結果。" }
+            let count = completed
+            DispatchQueue.main.async {
+                let stopped = self.packState == "cancel"
+                self.busy = false; self.packState = ""; self.packControl = nil
+                try? FileManager.default.removeItem(at: control)
+                self.status = stopped ? "已取消處理，已保留 \(count) \(unit)成功輸出。" : "處理完成：\(count)/\(jobs.count) \(unit)成功。請查看下方結果。"
+            }
         }
     }
 }
@@ -966,7 +991,22 @@ struct ContentView: View {
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 }.frame(minWidth:330,idealWidth:380,maxHeight:.infinity)
             }.frame(maxHeight:.infinity,alignment:.top)
-            HStack { if model.busy { ProgressView().controlSize(.small) }; Text(model.status).font(.callout).lineLimit(2).textSelection(.enabled); Spacer(); Button("處理目前系列") { model.pack() }.buttonStyle(.borderedProminent).disabled(model.busy || model.sources.isEmpty) }
+            HStack {
+                if model.busy && model.packState != "pause" { ProgressView().controlSize(.small) }
+                Text(model.packState == "cancel" ? "正在取消，清理暫存檔…" :
+                     model.packState == "pause" ? "已暫停 · " + model.status : model.status)
+                    .font(.callout).lineLimit(2).textSelection(.enabled)
+                Spacer()
+                if !model.packState.isEmpty {
+                    Button(model.packState == "pause" ? "繼續" : "暫停") {
+                        model.changePackState(model.packState == "pause" ? "run" : "pause")
+                    }.disabled(model.packState == "cancel")
+                    Button("取消處理", role: .destructive) { model.changePackState("cancel") }
+                        .disabled(model.packState == "cancel")
+                } else {
+                    Button("處理目前系列") { model.pack() }.buttonStyle(.borderedProminent).disabled(model.busy || model.sources.isEmpty)
+                }
+            }
             if !model.results.isEmpty { ScrollView { VStack(alignment:.leading) { ForEach(model.results,id:\.self) { Text($0).font(.caption).textSelection(.enabled) } }.frame(maxWidth:.infinity,alignment:.leading) }.frame(height:90) }
         }.padding(16).frame(minWidth:930,minHeight:620)
     }

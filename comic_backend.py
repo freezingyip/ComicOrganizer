@@ -2,6 +2,9 @@
 """Local comic scanning and RAR creation. JSON on stdout; progress on stderr."""
 from __future__ import annotations
 import argparse
+import errno
+import signal
+import time
 import json
 import os
 import posixpath
@@ -163,9 +166,78 @@ def command(name):
         if p and os.path.isfile(p) and os.access(p,os.X_OK): return p
     raise ComicError(f'找不到 {name}。請先安裝 RAR 命令列工具。')
 
+# The GUI starts one backend process per volume with a shared batch state.
+_control = None
+
+class PackCancelled(ComicError):
+    pass
+
+def checkpoint(child=None):
+    if _control is None:
+        return
+    stopped = False
+    try:
+        while True:
+            state = _control.read_text()
+            if state == 'cancel':
+                raise PackCancelled('已取消處理')
+            if state != 'pause':
+                return
+            if child is not None and not stopped:
+                child.send_signal(signal.SIGSTOP)
+                stopped = True
+            time.sleep(.1)
+    finally:
+        if stopped:
+            child.send_signal(signal.SIGCONT)
+
+def copy_pages(src, dst):
+    while True:
+        checkpoint()
+        data = src.read(1024 * 1024)
+        if not data:
+            return
+        dst.write(data)
+
+def install_new(staged, destination):
+    try:
+        os.link(staged, destination)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
+            raise
+    # exFAT lacks hard links. Reserve the name exclusively before replacing
+    # our empty placeholder with the verified file on the same filesystem.
+    with open(destination, 'xb') as placeholder:
+        identity = os.fstat(placeholder.fileno())
+    try:
+        os.replace(staged, destination)
+    except OSError:
+        if os.path.samestat(identity, os.lstat(destination)):
+            os.unlink(destination)
+        raise
+
 def run(args, **kwargs):
     try:
-        return subprocess.run(args,check=True,**kwargs)
+        if _control is None:
+            return subprocess.run(args,check=True,**kwargs)
+        checkpoint()
+        with subprocess.Popen(args, **kwargs) as child:
+            try:
+                while True:
+                    checkpoint(child)
+                    try:
+                        stdout, stderr = child.communicate(timeout=.15)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except BaseException:
+                child.kill()
+                child.communicate()
+                raise
+            result = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+            result.check_returncode()
+            return result
     except subprocess.CalledProcessError as e:
         err=e.stderr.decode('utf-8','replace') if isinstance(e.stderr,bytes) else (e.stderr or '')
         raise ComicError(f'指令執行失敗（{e.returncode}）：{err.strip()[:500]}') from e
@@ -280,7 +352,7 @@ def describe(path,password=None):
                     with tempfile.TemporaryDirectory(prefix='comic-inspect-') as t:
                         target=Path(t)/('nested'+Path(inner.filename).suffix)
                         try:
-                            with z.open(inner,pwd=password.encode('utf-8') if password else None) as source, target.open('wb') as dest: shutil.copyfileobj(source,dest)
+                            with z.open(inner,pwd=password.encode('utf-8') if password else None) as source, target.open('wb') as dest: copy_pages(source,dest)
                         except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開內層檔案，請檢查密碼或加密格式。') from e
                         result=describe(target,password)
                         return {'kind':suffix[1:],'page_count':result['page_count'],'encrypted':encrypted or result.get('encrypted',False),'nested':inner.filename}
@@ -352,7 +424,9 @@ def populate(source, directory, password=None):
     if p.is_dir():
         entries=folder_images(p)
         names=flat_page_names([e.name for e in entries])
-        for item,name in zip(entries,names): shutil.copyfile(item,d/name)
+        for item,name in zip(entries,names):
+            with item.open('rb') as src, (d/name).open('xb') as dst:
+                copy_pages(src, dst)
     elif "." + info["kind"] in ZIP_EXTS:
         with zipfile.ZipFile(p) as z:
             entries=zip_entries(z)
@@ -361,7 +435,7 @@ def populate(source, directory, password=None):
                 pwd=zip_password(z,entries,password)
                 for item,name in zip(entries,names):
                     try:
-                        with z.open(item,pwd=pwd) as a, (d/name).open('xb') as b: shutil.copyfileobj(a,b)
+                        with z.open(item,pwd=pwd) as a, (d/name).open('xb') as b: copy_pages(a,b)
                     except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開圖片，請檢查密碼或加密格式。') from e
             else:
                 inner=nested_entry(z)
@@ -369,7 +443,7 @@ def populate(source, directory, password=None):
                 with tempfile.TemporaryDirectory(prefix='comic-nested-') as t:
                     target=Path(t)/('nested'+Path(inner.filename).suffix)
                     try:
-                        with z.open(inner,pwd=password.encode('utf-8') if password else None) as a,target.open('wb') as b: shutil.copyfileobj(a,b)
+                        with z.open(inner,pwd=password.encode('utf-8') if password else None) as a,target.open('wb') as b: copy_pages(a,b)
                     except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開內層檔案，請檢查密碼或加密格式。') from e
                     populate(target,d,password)
     elif p.suffix.lower()=='.pdf':
@@ -377,6 +451,7 @@ def populate(source, directory, password=None):
         with fitz.open(p) as doc:
             if doc.needs_pass and not (password and doc.authenticate(password)): raise ComicError('PDF 需要密碼或密碼錯誤。')
             for i,page in enumerate(doc):
+                checkpoint()
                 # A rendered page includes text, vector art, and all images.
                 page.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).pil_save(str(d/f'{i+1:04}.jpg'),format='JPEG',quality=95)
                 if (i+1)%25==0: print(f'正在轉換 PDF：{i+1}/{len(doc)}',file=sys.stderr,flush=True)
@@ -468,26 +543,32 @@ def pack(source,destination,password=None,overwrite=False):
         # an existing file unless overwrite was explicitly chosen.
         fd,tmp_dest=tempfile.mkstemp(prefix='.comic-',suffix='.rar',dir=destination.parent)
         try:
-            with os.fdopen(fd,'wb') as w, archive.open('rb') as r: shutil.copyfileobj(r,w); w.flush(); os.fsync(w.fileno())
+            with os.fdopen(fd,'wb') as w, archive.open('rb') as r: copy_pages(r,w); w.flush(); os.fsync(w.fileno())
+            checkpoint()
             if overwrite: os.replace(tmp_dest,destination); tmp_dest=None
             else:
-                try: os.link(tmp_dest,destination)
+                try: install_new(tmp_dest,destination)
                 except FileExistsError as e: raise ComicError('輸出檔案已存在，請選擇跳過、另存或覆蓋。') from e
         finally:
             if tmp_dest and os.path.exists(tmp_dest): os.unlink(tmp_dest)
     return {'archive':str(destination),'page_count':len(files),'bytes':destination.stat().st_size}
 
 def main():
+    global _control
     parser=argparse.ArgumentParser()
     sub=parser.add_subparsers(dest='action',required=True)
     s=sub.add_parser('scan');s.add_argument('selection',nargs='+')
     s=sub.add_parser('preview');s.add_argument('source');s.add_argument('--output',required=True);s.add_argument('--password')
-    s=sub.add_parser('pack');s.add_argument('source');s.add_argument('--destination',required=True);s.add_argument('--password');s.add_argument('--overwrite',action='store_true')
+    s=sub.add_parser('pack');s.add_argument('source');s.add_argument('--destination',required=True);s.add_argument('--password');s.add_argument('--overwrite',action='store_true');s.add_argument('--control')
     args=parser.parse_args()
     try:
         if args.action=='scan': result=scan_selection(args.selection)
         elif args.action=='preview': result=preview(args.source,args.output,args.password)
-        else: result=pack(args.source,args.destination,args.password,args.overwrite)
+        else:
+            if args.control:
+                _control = Path(args.control)
+            checkpoint()
+            result=pack(args.source,args.destination,args.password,args.overwrite)
         print(json.dumps({'ok':True,**result},ensure_ascii=False))
     except Exception as e:
         print(json.dumps({'ok':False,'error':str(e)},ensure_ascii=False)); sys.exit(1)
