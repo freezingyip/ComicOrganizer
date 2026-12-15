@@ -3,10 +3,26 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from comic_backend import detect_volume, scan_directory, scan_selection
+from comic_backend import detect_volume, scan_directory, scan_selection, preview, populate
 
 
 class VolumeDetectionTests(unittest.TestCase):
+    def test_zip_disguised_as_rar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, number in [('作品 Vol.29.rar', 29), ('作品 Vol.31end.rar', 31), ('作品 Vol.30.cbr', 30)]:
+                source = root / name
+                with zipfile.ZipFile(source, 'w') as z:
+                    z.writestr('cover.jpg', b'cover')
+                    z.writestr('i-001.jpg', b'copyright')
+                item = scan_selection([source])['sources'][0]
+                self.assertEqual((item['kind'], item['page_count'], item['volume'], item['error']), ('zip', 2, number, None))
+                last = preview(source, root/'preview', tail_only=True)['pages'][-1]
+                self.assertEqual(Path(last['path']).read_bytes(), b'copyright')
+                dest = root / str(number)
+                dest.mkdir()
+                self.assertEqual([f.read_bytes() for f in populate(source, dest)], [b'cover', b'copyright'])
+
     def test_file_selection_excludes_siblings_and_preserves_source_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

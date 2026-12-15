@@ -264,6 +264,9 @@ def describe(path,password=None):
     if p.is_symlink(): raise ComicError('不處理符號連結。')
     if p.is_dir(): return {'kind':'folder','page_count':len(folder_images(p)),'encrypted':False}
     suffix=p.suffix.lower()
+    # Some comic distributors rename ZIP archives to .rar without converting.
+    if suffix in {'.rar', '.cbr'} and zipfile.is_zipfile(p):
+        suffix='.zip'
     if suffix in ZIP_EXTS:
         try:
             with zipfile.ZipFile(p) as z:
@@ -350,7 +353,7 @@ def populate(source, directory, password=None):
         entries=folder_images(p)
         names=flat_page_names([e.name for e in entries])
         for item,name in zip(entries,names): shutil.copyfile(item,d/name)
-    elif p.suffix.lower() in ZIP_EXTS:
+    elif "." + info["kind"] in ZIP_EXTS:
         with zipfile.ZipFile(p) as z:
             entries=zip_entries(z)
             if entries:
@@ -420,7 +423,7 @@ def preview(source,output,password=None, *, tail_only=False):
         files=folder_images(p)
         for i in chosen_indices(len(files)):
             f=files[i]; add(f.name,f.suffix.lower(),f.read_bytes())
-    elif p.suffix.lower() in ZIP_EXTS and not info.get('nested'):
+    elif "." + info["kind"] in ZIP_EXTS and not info.get('nested'):
         with zipfile.ZipFile(p) as z:
             items=zip_entries(z); pwd=zip_password(z,items,password)
             pages = epub_preview_entries(z,items,pwd,tail_only) if p.suffix.lower()=='.epub' else None

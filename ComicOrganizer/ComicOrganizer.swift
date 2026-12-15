@@ -836,7 +836,10 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
             var output = destination; var overwrite = false
             if FileManager.default.fileExists(atPath: destination) {
                 let alert = NSAlert(); alert.messageText = "已存在同名 RAR"; alert.informativeText = "\(URL(fileURLWithPath:destination).lastPathComponent)\n\n選擇要如何處理。"
-                alert.addButton(withTitle:"跳過"); alert.addButton(withTitle:"另存新檔"); alert.addButton(withTitle:"覆蓋")
+                alert.addButton(withTitle:"跳過"); alert.addButton(withTitle:"另存新檔")
+                if URL(fileURLWithPath:destination).standardizedFileURL == URL(fileURLWithPath:s.path).standardizedFileURL {
+                    alert.informativeText = "檔名與來源相同。請另存新檔以保留原檔。\n" + s.name
+                } else { alert.addButton(withTitle:"覆蓋") }
                 let answer = alert.runModal()
                 if answer == .alertFirstButtonReturn { results.append("跳過：\(s.name)"); continue }
                 if answer == .alertSecondButtonReturn {
