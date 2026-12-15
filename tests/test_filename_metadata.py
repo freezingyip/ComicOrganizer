@@ -14,6 +14,18 @@ class FilenameMetadataTests(unittest.TestCase):
         source += r'''
 @main struct MetadataRegressionChecks {
     @MainActor static func main() {
+        let tagged = "[Comic][Haikyu!! 排球少年！！][古舘春一][01][東立電子版].rar"
+        let parsed = metadataFromFilename(tagged)!
+        precondition(parsed.title == "Haikyu!! 排球少年！！" && parsed.authors == "古舘春一")
+        precondition(parsed.publisher == "東立" && parsed.edition == "電子版")
+        var one = Source(path:"", name:tagged, kind:"rar", volume:"1", count:192, error:nil, encrypted:false)
+        one.identifiedAuthors = "古舘春一"
+        var two = one
+        two.name = tagged.replacingOccurrences(of:"[01]", with:"[02]")
+        two.identifiedAuthors = "古館春一"
+        precondition(seriesAuthors([one,two]).value == "古舘春一")
+        two.name = "[排球少年][另一人][02].rar"
+        precondition(seriesAuthors([one,two]).value.isEmpty)
         let source = metadataFromFilename("[獵人][富坚义博][Vol.38][東立].zip")!
         precondition(source.title == "獵人" && source.authors == "富坚义博")
         precondition(source.publisher == "東立" && source.edition == nil)

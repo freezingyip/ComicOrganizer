@@ -64,6 +64,7 @@ def detect_series(name, *, is_file=False):
     def meaningful(title):
         return bool(title) and not re.fullmatch(r'(?i)(?:vol(?:ume)?|v|第|冊|卷|集|\d+)', title.strip())
 
+    name = re.sub(r'(?i)^\[comic\](?=(?:\[[^\]]+\]){3})', '', name)
     bracket = re.match(r'^\[([^\[\]]+)\]', name)
     if bracket:
         title = bracket.group(1).strip()

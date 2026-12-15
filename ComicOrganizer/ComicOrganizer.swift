@@ -139,6 +139,7 @@ func metadataFromFilename(_ name: String) -> FilenameMetadata? {
         fields.append(ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines))
         nextLocation = NSMaxRange(match.range)
     }
+    if fields.count >= 4 && fields[0].lowercased() == "comic" { fields.removeFirst() }
     guard fields.count >= 2 else { return nil }
     let volumePattern = try! NSRegularExpression(pattern: #"(?i)^(?:vol(?:ume)?\.?\s*|v\s*)\d+[a-z]?$|^第\s*\d+\s*[卷集冊]$|^\d+$"#)
     func isVolume(_ value: String) -> Bool {
@@ -153,7 +154,14 @@ func metadataFromFilename(_ name: String) -> FilenameMetadata? {
         // Recognize labels that explicitly describe a version, not publisher names.
         value.hasSuffix("版") || ["電子書", "电子书", "數位", "数位"].contains(value)
     }
-    let extra = Array(fields.dropFirst(2)).filter { !$0.isEmpty && !isVolume($0) }
+    var extra = Array(fields.dropFirst(2)).filter { !$0.isEmpty && !isVolume($0) }
+    for field in extra where field.hasSuffix("電子版") {
+        let company = String(field.dropLast(3))
+        if isPublisher(company) {
+            extra.removeAll { $0 == field }
+            extra += [company, "電子版"]
+        }
+    }
     let publishers = Set(extra.filter(isPublisher))
     let editions = Set(extra.filter { !isPublisher($0) && isEdition($0) })
     return FilenameMetadata(title: fields[0], authors: fields[1], publisher: publishers.count == 1 ? publishers.first : nil, edition: editions.count == 1 ? editions.first : nil)
@@ -188,6 +196,20 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
         return (existing, "系列檔名作者為「\(existing)」，OCR 辨識為「\(recognized)」；已保留檔名作者，請核對。")
     }
     return (recognized, nil)
+}
+
+func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
+    let confirmed = group.map(\.identifiedAuthors).filter { !$0.isEmpty }
+    let names = confirmed.isEmpty ? group.map(\.fallbackAuthors).filter { !$0.isEmpty } : confirmed
+    let variants = Dictionary(grouping: names, by: authorKey)
+    guard variants.count > 1 else { return (names.first ?? "", nil) }
+    let filenames = group.map(\.name)
+    let choices = variants.values.compactMap { $0.first }.sorted()
+    let detail = choices.prefix(4).joined(separator: "、")
+    if let match = choices.first(where: { filenameAuthorsAreConsistent(filenames, with: $0) }) {
+        return (match, "各卷作者辨識為「"+detail+"」，已採用與系列檔名一致的「"+match+"」，請核對。")
+    }
+    return ("", "各卷作者不一致（"+detail+"），請確認作者。")
 }
 
 @MainActor final class Model: ObservableObject {
@@ -555,11 +577,20 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
                 }
                 DispatchQueue.main.async {
                     var buckets: [String: [Source]] = [:]; var options: [SeriesOption] = []
+                    // Only reuse an exact filename alias if its verified volumes agree.
+                    var aliases: [String: Set<String>] = [:]
+                    for entry in loaded where entry.confident && entry.source.name.lowercased().hasPrefix("[comic]") {
+                        let alias = copyrightSeriesKey(entry.source.suggestedSeries) + ":" + entry.source.numberKind
+                        if let title = entry.series, copyrightSeriesKey(entry.source.suggestedSeries).hasSuffix(copyrightSeriesKey(title)) { aliases[alias, default: []].insert(copyrightSeriesKey(title)) }
+                    }
                     for entry in loaded {
                         let explicit = entry.series?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let confident = entry.confident && !explicit.isEmpty
                         let inferred = entry.inferred && !explicit.isEmpty
-                        let key = (confident || inferred) ? "series:" + copyrightSeriesKey(explicit) + ":" + entry.source.numberKind : "unknown:" + entry.source.path
+                        let alias = copyrightSeriesKey(explicit) + ":" + entry.source.numberKind
+                        let matches = aliases[alias] ?? []
+                        let titleKey = inferred && matches.count == 1 ? matches.first! : copyrightSeriesKey(explicit)
+                        let key = (confident || inferred) ? "series:" + titleKey + ":" + entry.source.numberKind : "unknown:" + entry.source.path
                         if buckets[key] == nil {
                             let label = confident ? explicit : (inferred ? "推測：" + explicit : "未確認：" + entry.source.name)
                             buckets[key] = []; options.append(SeriesOption(id: key, label: label, confident: confident, inferred: inferred, title: (confident || inferred) ? explicit : nil))
@@ -589,10 +620,10 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
                         state.recognitionAttempted = group.contains(where: { $0.identificationAttempted })
                         let confirmedAuthors = group.map(\.identifiedAuthors).filter { !$0.isEmpty }
                         let confirmedPublishers = group.map(\.identifiedPublisher).filter { !$0.isEmpty }
-                        let authorValues = Set(confirmedAuthors.isEmpty ? group.map(\.fallbackAuthors).filter { !$0.isEmpty } : confirmedAuthors)
+                        let authorResult = seriesAuthors(group)
+                        state.authors = authorResult.value
+                        if let warning = authorResult.warning { state.filenameWarnings.append(warning) }
                         let publisherValues = Set(confirmedPublishers.isEmpty ? group.map(\.fallbackPublisher).filter { !$0.isEmpty } : confirmedPublishers)
-                        if authorValues.count == 1 { state.authors = authorValues.first! }
-                        else if authorValues.count > 1 { state.filenameWarnings.append("此系列版權頁的作者辨識結果不一致，請核對。") }
                         if publisherValues.count == 1 { state.publisher = publisherValues.first! }
                         else if publisherValues.count > 1 { state.filenameWarnings.append("此系列版權頁的出版社辨識結果不一致，請核對。") }
                         if !confirmedAuthors.isEmpty && group.contains(where: { !$0.fallbackAuthors.isEmpty && !confirmedAuthors.map(authorKey).contains(authorKey($0.fallbackAuthors)) }) {
