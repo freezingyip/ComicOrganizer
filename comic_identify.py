@@ -268,6 +268,8 @@ def identify(source, password=None, output=None, evidence_only=False):
                 errors.append(str(exc))
                 continue
             if identified['identified']:
+                comic_ocr.refine_creators(page)
+                identified = identify_colophon([page])
                 if uncertain:
                     identified['warnings'].append('較後頁面有辨識歧義，請核對版權頁。')
                 identified['preview_pages'] = retained_pages()

@@ -18,6 +18,25 @@ class CreatorCreditTests(unittest.TestCase):
     def test_original_creator_imprint_slash_not_misread(self):
         self.assertEqual(_creator_entries('原作／進行諸島（GAノベル／SBクリエイティブ刊）'), [('原作','進行諸島')])
 
+    def test_combined_storyboard_and_original_credit(self):
+        metadata, _ = parse_pages([page(
+            '分鏡•原作：江藤俊司', '漫 畫：疾狼', '背 景：3rd le',
+            '上 色：Studio No.9', '譯者：吳筱昀',
+        )])
+        self.assertEqual(metadata['authors'], [
+            {'role': '原作', 'name': '江藤俊司'},
+            {'role': '漫畫', 'name': '疾狼'},
+        ])
+
+    def test_storyboard_and_original_label_inside_combined_credits(self):
+        self.assertEqual(
+            _creator_entries('作者：分 鏡／原 作：江藤 俊司／漫 畫：疾狼'),
+            [('原作', '江藤俊司'), ('漫畫', '疾狼')],
+        )
+
+    def test_standalone_storyboard_credit_is_not_treated_as_original_creator(self):
+        self.assertEqual(_creator_entries('分鏡：江藤俊司'), [])
+
     def test_generic_repeat_does_not_duplicate_specific_credits(self):
         metadata, _ = parse_pages([page('原作：鳥山明','漫畫：とよたろう','作者：鳥山明×とよたろう')])
         self.assertEqual(metadata['authors'], [{'role':'原作','name':'鳥山明'}, {'role':'漫畫','name':'とよたろう'}])

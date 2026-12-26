@@ -1,5 +1,9 @@
+import json
+import subprocess
 import unittest
-from comic_ocr import parse_pages
+from unittest.mock import patch
+
+from comic_ocr import parse_pages, refine_creators
 
 
 def rect(text, x, y, width, height):
@@ -69,6 +73,27 @@ class ColophonLayoutTests(unittest.TestCase):
     def test_missing_coordinates_do_not_pair_unrelated_lines(self):
         metadata, _ = parse([{'text': '作者'}, {'text': '其他行'}])
         self.assertEqual(metadata['authors'], [])
+
+    def test_retry_uses_a_stronger_reading_from_the_same_credit_row(self):
+        cases = [(.28, .73, True), (.75, .73, False), (.28, .3, False)]
+        for y, confidence, corrected in cases:
+            with self.subTest(y=y, confidence=confidence):
+                lines = [
+                    rect('漫', .2635, .59, .0187, .0131),
+                    dict(rect('畫：疾狠', .2985, .59, .0855, .0146), confidence=.3),
+                ]
+                page = {'path': 'colophon.png', 'passes': [{'lines': lines}]}
+                # Retry coordinates are relative to the crop and the OCR may drop
+                # the first fragment of the label. The original label is retained.
+                retried = dict(rect('畫：疾狼', .364, y, .266, .266), confidence=confidence)
+                output = json.dumps([{'passes': [{'lines': [retried]}]}])
+                with patch('comic_ocr.helper_path', return_value='vision_ocr'), \
+                     patch('comic_ocr.subprocess.run', return_value=subprocess.CompletedProcess([], 0, output)):
+                    refine_creators(page)
+                metadata, _ = parse(lines)
+                self.assertEqual(metadata['authors'], [
+                    {'role': '漫畫', 'name': '疾狼' if corrected else '疾狠'},
+                ])
 
 
 if __name__ == '__main__':

@@ -198,18 +198,39 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
     return (recognized, nil)
 }
 
+struct AuthorCandidate: Identifiable {
+    let name: String
+    let sources: [String]
+    var id: String { authorKey(name) }
+    var label: String { "\(name)（\(sources.joined(separator: "、"))）" }
+}
+
+func authorCandidates(_ group: [Source]) -> [AuthorCandidate] {
+    let hasColophonAuthors = group.contains { !authorKey($0.identifiedAuthors).isEmpty }
+    let readings = group.compactMap { source -> (name: String, source: String)? in
+        let name = hasColophonAuthors ? source.identifiedAuthors : source.fallbackAuthors
+        guard !authorKey(name).isEmpty else { return nil }
+        let unit = source.numberKind == "chapter" ? "話" : "卷"
+        let label = source.volume.isEmpty ? source.name : "第 \(source.volume) \(unit)"
+        return (name, label)
+    }
+    let groups = Dictionary(grouping: readings, by: { authorKey($0.name) })
+    return groups.values.compactMap { readings in
+        guard let name = readings.first?.name else { return nil }
+        let sources = Set(readings.map(\.source)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return AuthorCandidate(name: name, sources: sources)
+    }.sorted { $0.name < $1.name }
+}
+
 func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
-    let confirmed = group.map(\.identifiedAuthors).filter { !$0.isEmpty }
-    let names = confirmed.isEmpty ? group.map(\.fallbackAuthors).filter { !$0.isEmpty } : confirmed
-    let variants = Dictionary(grouping: names, by: authorKey)
-    guard variants.count > 1 else { return (names.first ?? "", nil) }
+    let choices = authorCandidates(group).map(\.name)
+    guard choices.count > 1 else { return (choices.first ?? "", nil) }
     let filenames = group.map(\.name)
-    let choices = variants.values.compactMap { $0.first }.sorted()
     let detail = choices.prefix(4).joined(separator: "、")
     if let match = choices.first(where: { filenameAuthorsAreConsistent(filenames, with: $0) }) {
         return (match, "各卷作者辨識為「"+detail+"」，已採用與系列檔名一致的「"+match+"」，請核對。")
     }
-    return ("", "各卷作者不一致（"+detail+"），請確認作者。")
+    return ("", "各卷作者辨識結果不一致。請核對版權頁後選擇候選作者或自行輸入。")
 }
 
 @MainActor final class Model: ObservableObject {
@@ -251,6 +272,15 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
     private var recognitionAttempted = false
     var mergeableSeriesOptions: [SeriesOption] {
         seriesOptions.filter { $0.id != selectedSeries && seriesStates[$0.id]?.numberKind == numberKind }
+    }
+    var authorReviewWarning: String? {
+        authorsEdited ? nil : seriesAuthors(sources).warning
+    }
+
+    func chooseAuthor(_ candidate: AuthorCandidate) {
+        guard !busy else { return }
+        authors = candidate.name
+        authorsEdited = true
     }
 
     let python = ["/Library/Frameworks/Python.framework/Versions/3.13/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
@@ -381,9 +411,11 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
         }
         destination.sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         destination.missing = missingVolumes(destination.sources)
+        if !destination.authorsEdited { destination.authors = seriesAuthors(destination.sources).value }
         seriesStates[targetKey] = destination
         let oldKey = selectedSeries
         missing = missingVolumes(sources)
+        if !authorsEdited { authors = seriesAuthors(sources).value }
         saveCurrentSeries()
         if sources.isEmpty {
             seriesStates.removeValue(forKey: oldKey)
@@ -406,6 +438,7 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
         let byNumber = Dictionary(grouping: target.sources.indices.filter { !target.sources[$0].volume.isEmpty }, by: { target.sources[$0].volume })
         for duplicates in byNumber.values where duplicates.count > 1 { for i in duplicates { target.sources[i].chosen = false } }
         target.missing = missingVolumes(target.sources)
+        if !target.authorsEdited { target.authors = seriesAuthors(target.sources).value }
         let notice = "已手動合併系列，請核對書名、作者與卷數。"
         if !target.filenameWarnings.contains(notice) { target.filenameWarnings.append(notice) }
         target.metadataWarnings = target.filenameWarnings
@@ -449,6 +482,10 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
         current.metadataWarnings = current.filenameWarnings
         seriesStates[selectedSeries] = current
         sources = current.sources; missing = current.missing
+        if !authorsEdited {
+            authors = seriesAuthors(sources).value
+            seriesStates[selectedSeries]?.authors = authors
+        }
         filenameWarnings = current.filenameWarnings; metadataWarnings = current.metadataWarnings
         status = "已把 \(moved) 個未確認來源移到目前系列。請確認分組及勾選。"
     }
@@ -622,7 +659,6 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                         let confirmedPublishers = group.map(\.identifiedPublisher).filter { !$0.isEmpty }
                         let authorResult = seriesAuthors(group)
                         state.authors = authorResult.value
-                        if let warning = authorResult.warning { state.filenameWarnings.append(warning) }
                         let publisherValues = Set(confirmedPublishers.isEmpty ? group.map(\.fallbackPublisher).filter { !$0.isEmpty } : confirmedPublishers)
                         if publisherValues.count == 1 { state.publisher = publisherValues.first! }
                         else if publisherValues.count > 1 { state.filenameWarnings.append("此系列版權頁的出版社辨識結果不一致，請核對。") }
@@ -708,7 +744,9 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                                 self.moveSource(updated, to: desired, manual: false)
                             } else if !updated.manuallyGrouped {
                                 if !self.titleEdited && self.title == initialTitle { self.title = updated.suggestedSeries }
-                                if !self.authorsEdited && self.authors == initialAuthors && self.authors.isEmpty { self.authors = updated.fallbackAuthors }
+                                if !self.authorsEdited && self.authors == initialAuthors {
+                                    self.authors = seriesAuthors(self.sources).value
+                                }
                                 if !self.publisherEdited && self.publisher == initialPublisher && self.publisher.isEmpty { self.publisher = updated.fallbackPublisher }
                             }
                             self.metadataWarnings = self.filenameWarnings + updated.identificationWarnings
@@ -753,16 +791,19 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                     if manualConflict {
                         review.append("此來源手動分組與版權頁書名「\(recognized)」不同，請核對。")
                     } else if !self.titleEdited && self.title == initialTitle { self.title = recognized }
-                    if !manualConflict && !auth.isEmpty {
-                        if !self.authorsEdited && self.authors == initialAuthors { self.authors = auth }
-                        else { review.append("作者已手動修改，保留輸入內容；版權頁辨識為「\(auth)」。") }
+                    if !manualConflict {
+                        if !self.authorsEdited && self.authors == initialAuthors {
+                            self.authors = seriesAuthors(self.sources).value
+                        } else if !auth.isEmpty && authorKey(self.authors) != authorKey(auth) {
+                            review.append("作者已手動修改，保留輸入內容；版權頁辨識為「\(auth)」。")
+                        }
                     }
                     if !manualConflict && !publisher.isEmpty {
                         if !self.publisherEdited && self.publisher == initialPublisher { self.publisher = publisher }
                         else { review.append("出版社已手動修改，保留輸入內容；版權頁辨識為「\(publisher)」。") }
                     }
                     self.metadataWarnings = review
-                    self.status = review.isEmpty ? "辨識完成。請查看版權頁並確認資料。" : "請確認辨識結果，詳見欄位下方提醒。"
+                    self.status = review.isEmpty && self.authorReviewWarning == nil ? "辨識完成。請查看版權頁並確認資料。" : "請確認辨識結果，詳見欄位下方提醒。"
                 }
             } catch { DispatchQueue.main.async { self.busy = false; self.status = "辨識失敗：\(error.localizedDescription)" } }
         }
@@ -1003,12 +1044,24 @@ struct ContentView: View {
                 VStack(alignment:.leading,spacing:8) {
                     Text("命名與版權頁").font(.headline)
                     HStack { Text("書名").frame(width:48,alignment:.leading); TextField("書名",text:Binding(get: { model.title }, set: { model.title = $0; model.titleEdited = true })) }
-                    HStack { Text("作者").frame(width:48,alignment:.leading); TextField("原作×漫畫×角色原案",text:Binding(get: { model.authors }, set: { model.authors = $0; model.authorsEdited = true })) }
+                    HStack {
+                        Text("作者").frame(width:48,alignment:.leading)
+                        TextField("原作×漫畫×角色原案",text:Binding(get: { model.authors }, set: { model.authors = $0; model.authorsEdited = true }))
+                        let candidates = authorCandidates(model.sources)
+                        if candidates.count > 1 {
+                            Menu("候選作者") {
+                                ForEach(candidates) { candidate in
+                                    Button(candidate.label) { model.chooseAuthor(candidate) }
+                                }
+                            }.fixedSize().disabled(model.busy)
+                        }
+                    }
                     HStack { Text("出版社").frame(width:48,alignment:.leading); TextField("出版社",text:Binding(get: { model.publisher }, set: { model.publisher = $0; model.publisherEdited = true })) }
                     HStack { Text("版本").frame(width:48,alignment:.leading); TextField("選填，例如電子版",text:Binding(get: { model.edition }, set: { model.edition = $0; model.editionEdited = true })) }
                     Text("所有欄位均可留空，留空不會加入方括號；請核對辨識結果。").font(.caption).foregroundStyle(.secondary)
-                    if !model.metadataWarnings.isEmpty {
-                        Text(model.metadataWarnings.joined(separator: "；")).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                    let warnings = model.metadataWarnings + [model.authorReviewWarning].compactMap { $0 }
+                    if !warnings.isEmpty {
+                        Text(warnings.joined(separator: "；")).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
                     }
                     if let example = model.sources.first(where: { $0.chosen && (model.numberKind == "chapter" ? model.chapterKey($0.volume) != nil : Int($0.volume) != nil) }) { Text("預計檔名：\(model.target(example))").font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
                     ZStack { RoundedRectangle(cornerRadius:6).fill(Color.gray.opacity(0.09)); if let image = model.preview { Image(nsImage:image).resizable().scaledToFit().padding(4) } else { Text("選擇來源旁的「辨識」\n查看版權頁").multilineTextAlignment(.center).foregroundStyle(.secondary) } }.frame(height:260)

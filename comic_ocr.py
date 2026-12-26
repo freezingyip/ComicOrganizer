@@ -24,8 +24,12 @@ ORIGINAL_LABEL = re.compile(r"^\s*[(（]?\s*(?:原名|原著名|原書名|原书
 ROLE_ORDER = ("原作", "漫畫", "角色原案", "作者")
 # Vision may split widely spaced role characters into separate boxes.
 # Accept the spaces inserted when the boxes are joined on the same row.
+ROLE_PREFIX = r"[\s■□●▪◆◇・]*"
 ROLE_LABELS = r"角\s*色\s*(?:原\s*案|設\s*計)|原\s*作|漫\s*[畫画]|作\s*[畫画]|[作著]\s*者"
-ROLE_PATTERN = re.compile(rf"^[\s■□●▪◆◇・]*({ROLE_LABELS})(?:\s*[：:/／]\s*|\s+)(.+?)\s*$")
+ROLE_PATTERN = re.compile(rf"^{ROLE_PREFIX}({ROLE_LABELS})(?:\s*[：:/／]\s*|\s+)(.+?)\s*$")
+COMBINED_ORIGINAL_LABEL = re.compile(
+    rf"((?:^|[：:/／]){ROLE_PREFIX})分\s*[鏡镜]\s*[・･•·‧／/&＆、，,＋+及與与]\s*原\s*作(?=\s*[：:/／]|\s+)"
+)
 # A colophon may combine credits on one line, such as
 # 「作者：原作：鳥山 明／漫畫：とよたろう」. Split only on a slash
 # followed by a recognized role label, not slashes within imprint names.
@@ -77,7 +81,7 @@ def publisher_name(s: str) -> str:
     return re.sub(r"(?:股份有限公司|有限公司|出版社|出版公司|出版事業|出版)$", "", s).strip()
 
 
-def _coalesce_lines(lines: list[dict]) -> list[str]:
+def _line_groups(lines: list[dict]) -> list[list[dict]]:
     """Join OCR fragments only when their boxes are on the same printed row.
 
     Colophons often put a label and value in separate columns. Use bounding-box
@@ -109,11 +113,18 @@ def _coalesce_lines(lines: list[dict]) -> list[str]:
             groups.append([item])
         else:
             best.append(item)
-    return [cleanup(" ".join(item.get("text", "").strip() for item in sorted(group, key=lambda v: v.get("x", 0)))) for group in groups]
+    return [sorted(group, key=lambda item: item.get("x", 0)) for group in groups]
+
+
+def _coalesce_lines(lines: list[dict]) -> list[str]:
+    return [cleanup(" ".join(item["text"].strip() for item in row)) for row in _line_groups(lines)]
 
 
 def _creator_entries(text: str) -> list[tuple[str, str]]:
     """Extract labeled creators without treating wrapper labels as a name."""
+    # A single credit can combine the storyboard and original creator.
+    # Normalize the role before splitting so an internal slash stays in the label.
+    text = COMBINED_ORIGINAL_LABEL.sub(r"\g<1>原作", text)
     parts = NESTED_ROLE_SPLIT.split(text)
     if not parts:
         return []
@@ -280,6 +291,68 @@ def parse_pages(pages: list[dict]) -> tuple[dict, list[str]]:
     if errors:
         warnings.extend(errors)
     return metadata, warnings
+
+
+def refine_creators(page: dict) -> None:
+    """Retry small, low-confidence credit lines on the confirmed colophon."""
+    def has_box(line):
+        return all(isinstance(line.get(k), (int, float)) for k in ("x", "y", "height", "width"))
+
+    credit_value = re.compile(r"^([^：:]+)[：:]\s*(\S.*?)\s*$")
+    pending = []
+    for recognition in page.get("passes", []):
+        for row in _line_groups(recognition.get("lines", [])):
+            if not all(has_box(line) for line in row):
+                continue
+            entries = _creator_entries(" ".join(line["text"].strip() for line in row))
+            if len(entries) != 1:
+                continue
+            fields = [line for line in row if credit_value.fullmatch(line["text"].strip())]
+            if len(fields) != 1:
+                continue
+            field = fields[0]
+            if 0 < field.get("confidence", 1) < 0.5 and 0 < field["height"] <= 0.035:
+                pending.append((row, field, entries[0][0]))
+    if not pending:
+        return
+    boxes = [line for row, _, _ in pending for line in row]
+    left = max(0, min(line["x"] for line in boxes) - 0.025)
+    bottom = max(0, min(line["y"] for line in boxes) - 0.01)
+    right = min(1, max(line["x"] + line["width"] for line in boxes) + 0.035)
+    top = min(1, max(line["y"] + line["height"] for line in boxes) + 0.01)
+    width, height = right - left, top - bottom
+    if not (0 < width <= 0.8 and 0 < height <= 0.35):
+        return
+    try:
+        proc = subprocess.run([str(helper_path()), "--credit-region",
+                               *map(str, (left, bottom, width, height)), page["path"]],
+                              capture_output=True, text=True, timeout=10, check=True)
+        retry_lines = json.loads(proc.stdout)[0]["passes"][0]["lines"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
+        return
+
+    for row, field, role in pending:
+        label = credit_value.fullmatch(field["text"].strip())[1]
+        values = {}
+        for line in retry_lines:
+            if not has_box(line) or line.get("confidence", 0) < 0.5:
+                continue
+            refined = credit_value.fullmatch(line["text"].strip())
+            if not refined:
+                continue
+            label_matches = cleanup(refined[1]) == cleanup(label)
+            if not label_matches and [r for r, _ in _creator_entries(line["text"])] != [role]:
+                continue
+            x = left + line["x"] * width
+            y = bottom + (line["y"] + line["height"] / 2) * height
+            if abs(y - (field["y"] + field["height"] / 2)) > 0.45 * field["height"]:
+                continue
+            if not row[0]["x"] - 0.012 <= x <= field["x"] + 0.025:
+                continue
+            values[refined[2]] = max(line["confidence"], values.get(refined[2], 0))
+        if len(values) == 1:
+            value, confidence = next(iter(values.items()))
+            field.update(text=f"{label}：{value}", confidence=confidence)
 
 
 def recognize(image_paths: list[str]) -> dict:
