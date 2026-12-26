@@ -174,6 +174,12 @@ _control = None
 class PackCancelled(ComicError):
     pass
 
+
+class PasswordRequired(ComicError):
+    def __init__(self, message, page_count=None):
+        super().__init__(message)
+        self.page_count = page_count
+
 def checkpoint(child=None):
     if _control is None:
         return
@@ -253,70 +259,118 @@ def get_pdf():
 
 def zip_entries(z):
     items=[i for i in z.infolist() if not i.is_dir() and is_image(i.filename)]
-    # Published EPUBs often include a separate thumbnail outside the page directory.
-    preferred=[i for i in items if re.search(r'(^|/)item/images?/',i.filename,re.I)]
-    if preferred: items=preferred
     return sorted(items,key=lambda i:natural(i.filename))
 
-def epub_preview_entries(z, items, pwd, tail_only):
-    """Follow the EPUB spine for previews without changing exported files."""
-    def xml(name):
-        if z.getinfo(name).file_size > 4 * 1024 * 1024:
-            raise ValueError('oversized EPUB XML')
-        return ET.fromstring(z.read(name, pwd=pwd))
 
-    def resolve(base, ref):
-        path = unquote(urlsplit(ref).path)
-        return posixpath.normpath(posixpath.join(posixpath.dirname(base), path))
+def epub_xml(z, name, pwd=None):
+    if z.getinfo(name).file_size > 4 * 1024 * 1024:
+        raise ValueError('oversized EPUB XML')
+    return ET.fromstring(z.read(name, pwd=pwd))
 
-    try:
-        package = xml('META-INF/container.xml').find('.//{*}rootfile')
-        if package is None:
-            return None
-        opf = package.attrib['full-path']
-        book = xml(opf)
-        manifest = {i.attrib['id']: resolve(opf, i.attrib['href'])
-                    for i in book.findall('./{*}manifest/{*}item')}
-        spine = [manifest[i.attrib['idref']] for i in book.findall('./{*}spine/{*}itemref')
-                 if i.get('linear', 'yes') != 'no']
-        images = {i.filename: i for i in items}
-        def page(name):
-            if name in images:
-                return images[name]
-            if is_image(name):
-                return z.getinfo(name)
-            for node in xml(name).iter():
-                if node.tag.split('}')[-1] not in ('img', 'image'):
-                    continue
-                ref = node.get('src') or node.get('{http://www.w3.org/1999/xlink}href') or node.get('href')
-                if ref and is_image(resolve(name, ref)):
-                    return z.getinfo(resolve(name, ref))
-            return None
 
-        # Read only the tail documents needed, skipping text-only pages.
-        pages = []
-        for name in reversed(spine):
-            image = page(name)
-            if image is not None:
-                pages.append(image)
-                if len(pages) == (OCR_PAGE_LIMIT if tail_only else 6):
-                    break
-        pages.reverse()
-        if not tail_only and spine:
-            cover = page(spine[0])
-            if cover is not None and cover not in pages:
-                pages.insert(0, cover)
-        return pages or None
-    except (KeyError, ValueError, ET.ParseError, RuntimeError, LookupError, zipfile.BadZipFile):
+def epub_local_path(base, ref):
+    url = urlsplit(ref)
+    path = unquote(url.path)
+    if url.scheme or url.netloc or not path or path.startswith('/'):
         return None
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(base), path))
+    return resolved if resolved != '..' and not resolved.startswith('../') else None
+
+
+def epub_documents(z, pwd=None):
+    """Return the book package and local reading-order document paths."""
+    package = epub_xml(z, 'META-INF/container.xml', pwd).find('.//{*}rootfile')
+    if package is None:
+        raise ValueError('missing EPUB rootfile')
+    opf = package.attrib['full-path']
+    book = epub_xml(z, opf, pwd)
+    manifest = {item.attrib['id']: epub_local_path(opf, item.attrib['href'])
+                for item in book.findall('./{*}manifest/{*}item')}
+    spine = [manifest.get(item.get('idref')) for item in book.findall('./{*}spine/{*}itemref')
+             if item.get('linear', 'yes') != 'no']
+    if not spine:
+        raise ValueError('missing EPUB spine')
+    return book, spine
+
+
+_EPUB_PARSE_ERRORS = (KeyError, ValueError, ET.ParseError, RuntimeError, LookupError, zipfile.BadZipFile)
+
+
+def zip_page_plan(z, suffix, password):
+    """Return ordered image entries, count mapped to EPUB spine, and warnings."""
+    images = zip_entries(z)
+    if suffix != '.epub' or not images:
+        return images, 0, []
+    pwd = password.encode('utf-8') if password else None
+    try:
+        _, spine = epub_documents(z, pwd)
+    except _EPUB_PARSE_ERRORS:
+        return images, 0, ['無法讀取 EPUB 閱讀清單，將依檔名排序並保留所有圖片。']
+
+    by_name = {image.filename: image for image in images}
+    pages = []
+    unresolved = False
+    for name in spine:
+        checkpoint()
+        if name in by_name:
+            pages.append(by_name[name])
+            continue
+        if name is None or is_image(name):
+            unresolved = True
+            continue
+        try:
+            document = epub_xml(z, name, pwd)
+        except _EPUB_PARSE_ERRORS:
+            unresolved = True
+            continue
+        for node in document.iter():
+            if node.tag.split('}')[-1] not in ('img', 'image'):
+                continue
+            ref = node.get('src') or node.get('{http://www.w3.org/1999/xlink}href') or node.get('href')
+            if not ref:
+                continue
+            try:
+                target = epub_local_path(name, ref)
+            except ValueError:
+                unresolved = True
+                continue
+            if target in by_name:
+                pages.append(by_name[target])
+            elif target and is_image(target):
+                unresolved = True
+
+    if not pages:
+        return images, 0, ['EPUB 閱讀清單未能對應圖片，將依檔名排序並保留所有圖片。']
+    mapped = set(pages)
+    supplemental = [entry for entry in images if entry not in mapped]
+    warnings = []
+    if unresolved:
+        warnings.append('EPUB 部分閱讀頁無法對應，請核對預覽及輸出順序。')
+    if supplemental:
+        warnings.append(f'另保留 {len(supplemental)} 張閱讀清單以外的圖片，排在 RAR 末尾。')
+    return pages + supplemental, len(pages), warnings
 
 def nested_entry(z):
     entries=[i for i in z.infolist() if not i.is_dir() and not any(x.startswith('.') or x=='__MACOSX' for x in PurePosixPath(i.filename).parts) and Path(i.filename).suffix.lower() in ('.epub','.cbz','.pdf')]
     return entries[0] if len(entries)==1 else None
 
+def copy_nested_book(z, entry, target, password):
+    pwd = zip_password(z, [entry], password)
+    try:
+        with z.open(entry, pwd=pwd) as source, target.open('wb') as dest:
+            copy_pages(source, dest)
+    except (RuntimeError, NotImplementedError) as e:
+        raise ComicError('無法解開內層檔案，請檢查密碼或加密格式。') from e
+
 def rar_list(path,password=None):
     argv=[command('unrar'),'lb','-c-','-p'+password if password else '-p-','--',str(path)]
-    result=run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+        result=run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    except ComicError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, subprocess.CalledProcessError) and cause.returncode == 11:
+            raise PasswordRequired('RAR 需要密碼或密碼錯誤。') from exc
+        raise
     names=result.stdout.decode('utf-8','replace').splitlines()
     return sorted((n for n in names if is_image(n)),key=natural)
 
@@ -344,27 +398,33 @@ def describe(path,password=None):
     if suffix in ZIP_EXTS:
         try:
             with zipfile.ZipFile(p) as z:
-                entries=zip_entries(z)
+                entries, _, warnings = zip_page_plan(z, suffix, password)
                 if entries:
-                    return {'kind':suffix[1:],'page_count':len(entries),'encrypted':any(i.flag_bits & 1 for i in entries)}
+                    info = {'kind':suffix[1:],'page_count':len(entries),'encrypted':any(i.flag_bits & 1 for i in entries)}
+                    if warnings:
+                        info['source_warnings'] = warnings
+                    return info
                 inner=nested_entry(z)
                 if inner:
                     encrypted=bool(inner.flag_bits & 1)
                     if encrypted and not password: return {'kind':suffix[1:],'page_count':None,'encrypted':True,'nested':inner.filename}
                     with tempfile.TemporaryDirectory(prefix='comic-inspect-') as t:
                         target=Path(t)/('nested'+Path(inner.filename).suffix)
-                        try:
-                            with z.open(inner,pwd=password.encode('utf-8') if password else None) as source, target.open('wb') as dest: copy_pages(source,dest)
-                        except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開內層檔案，請檢查密碼或加密格式。') from e
+                        copy_nested_book(z, inner, target, password)
                         result=describe(target,password)
-                        return {'kind':suffix[1:],'page_count':result['page_count'],'encrypted':encrypted or result.get('encrypted',False),'nested':inner.filename}
+                        info = {'kind':suffix[1:],'page_count':result['page_count'],'encrypted':encrypted or result.get('encrypted',False),'nested':inner.filename}
+                        if 'source_warnings' in result:
+                            info['source_warnings'] = result['source_warnings']
+                        return info
                 raise ComicError('壓縮檔中找不到圖片，或包含多個內層電子書。')
         except zipfile.BadZipFile as e: raise ComicError('ZIP 或 EPUB 格式損壞。') from e
     if suffix=='.pdf':
         fitz=get_pdf()
         with fitz.open(p) as doc:
-            if doc.needs_pass and not (password and doc.authenticate(password)): raise ComicError('PDF 需要密碼或密碼錯誤。')
-            return {'kind':'pdf','page_count':len(doc),'encrypted':bool(doc.is_encrypted)}
+            encrypted = bool(doc.needs_pass)
+            if encrypted and not (password and doc.authenticate(password)):
+                raise PasswordRequired('PDF 需要密碼或密碼錯誤。')
+            return {'kind':'pdf','page_count':len(doc),'encrypted':encrypted and not password}
     if suffix in {'.rar','.cbr'}:
         items=rar_list(p,password)
         if not items: raise ComicError('RAR 中找不到圖片，或檔案需要密碼。')
@@ -405,16 +465,18 @@ def scan_sources(root, paths):
         try:
             item.update(describe(p)); item['error']=None
             if item['kind']=='folder' and not item['page_count']: continue
+        except PasswordRequired as e:
+            item.update(kind=p.suffix.lower().lstrip('.'), page_count=e.page_count, encrypted=True, error=None)
         except Exception as e:
             item.update(kind='folder' if p.is_dir() else p.suffix.lower().lstrip('.'),page_count=None,encrypted=None,error=str(e))
         sources.append(item)
     return {'root':str(root),'sources':assign_series(sources, parent_name=root.name)}
 
 def flat_page_names(names):
-    # Inputs are already naturally sorted by full path. Renumber the whole
-    # volume on collision so the next chapter starts after the previous one.
-    keys = {unicodedata.normalize('NFC', name).casefold() for name in names}
-    if len(keys) == len(names):
+    # Full paths or EPUB records establish reading order. Flattening can
+    # change that order even when the original basenames are all distinct.
+    keys = [natural(unicodedata.normalize('NFC', name)) for name in names]
+    if all(left < right for left, right in zip(keys, keys[1:])):
         return names
     width = max(4, len(str(len(names))))
     return [f'{i:0{width}d}{PurePosixPath(name).suffix}' for i, name in enumerate(names, 1)]
@@ -431,7 +493,7 @@ def populate(source, directory, password=None):
                 copy_pages(src, dst)
     elif "." + info["kind"] in ZIP_EXTS:
         with zipfile.ZipFile(p) as z:
-            entries=zip_entries(z)
+            entries, _, _ = zip_page_plan(z, p.suffix.lower(), password)
             if entries:
                 names=flat_page_names([PurePosixPath(e.filename.replace('\\','/')).name for e in entries])
                 pwd=zip_password(z,entries,password)
@@ -444,9 +506,7 @@ def populate(source, directory, password=None):
                 if not inner: raise ComicError('找不到可處理的內層電子書。')
                 with tempfile.TemporaryDirectory(prefix='comic-nested-') as t:
                     target=Path(t)/('nested'+Path(inner.filename).suffix)
-                    try:
-                        with z.open(inner,pwd=password.encode('utf-8') if password else None) as a,target.open('wb') as b: copy_pages(a,b)
-                    except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開內層檔案，請檢查密碼或加密格式。') from e
+                    copy_nested_book(z, inner, target, password)
                     populate(target,d,password)
     elif p.suffix.lower()=='.pdf':
         fitz=get_pdf()
@@ -455,7 +515,7 @@ def populate(source, directory, password=None):
             for i,page in enumerate(doc):
                 checkpoint()
                 # A rendered page includes text, vector art, and all images.
-                page.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).pil_save(str(d/f'{i+1:04}.jpg'),format='JPEG',quality=95)
+                page.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).save(str(d/f'{i+1:04}.jpg'), jpg_quality=95)
                 if (i+1)%25==0: print(f'正在轉換 PDF：{i+1}/{len(doc)}',file=sys.stderr,flush=True)
     elif p.suffix.lower() in {'.rar','.cbr'}:
         entries=rar_list(p,password)
@@ -474,12 +534,10 @@ def populate(source, directory, password=None):
         raise ComicError('整理後頁數與來源不符，已停止打包。')
     return files
 
-def preview(source,output,password=None, *, tail_only=False):
+def preview(source,output,password=None, *, tail_only=False, _nested_depth=0):
     # Preview only the first and last few pages; avoid rendering entire PDFs.
     out=Path(output); out.mkdir(parents=True,exist_ok=True)
     p=Path(source)
-    info=describe(p,password)
-    if info['page_count'] == 0: raise ComicError('找不到可預覽的圖片。')
     result=[]
     def chosen_indices(count):
         # Identification examines the final four in reverse order. Keep the
@@ -490,6 +548,41 @@ def preview(source,output,password=None, *, tail_only=False):
         target=out/f'preview-{len(result):02}{ext}'
         target.write_bytes(data)
         result.append({'path':str(target.resolve()),'label':label})
+    suffix = p.suffix.lower()
+    if suffix in {'.rar', '.cbr'} and zipfile.is_zipfile(p):
+        suffix = '.zip'
+    if suffix in ZIP_EXTS and p.is_file() and not p.is_symlink():
+        try:
+            with zipfile.ZipFile(p) as z:
+                items, spine_count, warnings = zip_page_plan(z, suffix, password)
+                if not items:
+                    inner = nested_entry(z)
+                    if inner is None:
+                        raise ComicError('壓縮檔中找不到圖片，或包含多個內層電子書。')
+                    if _nested_depth >= 8:
+                        raise ComicError('壓縮檔的內層檔案過多，請先手動解壓。')
+                    with tempfile.TemporaryDirectory(prefix='comic-preview-') as tmp:
+                        target = Path(tmp) / ('nested' + Path(inner.filename).suffix)
+                        copy_nested_book(z, inner, target, password)
+                        return preview(target, out, password, tail_only=tail_only, _nested_depth=_nested_depth + 1)
+                # Unmapped assets may include ads or thumbnails. Retain them
+                # in the export but prefer the actual reading sequence for OCR.
+                candidates = items[:spine_count] if tail_only and spine_count else items
+                pwd = zip_password(z, candidates, password)
+                for i in chosen_indices(len(candidates)):
+                    item = candidates[i]
+                    try: data=z.read(item,pwd=pwd)
+                    except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開圖片，請檢查密碼或加密格式。') from e
+                    name=PurePosixPath(item.filename.replace('\\','/')).name
+                    add(name,Path(name).suffix.lower(),data)
+        except zipfile.BadZipFile as e:
+            raise ComicError('ZIP 或 EPUB 格式損壞。') from e
+        info = {'pages': result, 'page_count': len(items)}
+        if warnings:
+            info['source_warnings'] = warnings
+        return info
+    info=describe(p,password)
+    if info['page_count'] == 0: raise ComicError('找不到可預覽的圖片。')
     if p.suffix.lower()=='.pdf' and p.is_file():
         fitz=get_pdf()
         with fitz.open(p) as doc:
@@ -500,15 +593,6 @@ def preview(source,output,password=None, *, tail_only=False):
         files=folder_images(p)
         for i in chosen_indices(len(files)):
             f=files[i]; add(f.name,f.suffix.lower(),f.read_bytes())
-    elif "." + info["kind"] in ZIP_EXTS and not info.get('nested'):
-        with zipfile.ZipFile(p) as z:
-            items=zip_entries(z); pwd=zip_password(z,items,password)
-            pages = epub_preview_entries(z,items,pwd,tail_only) if p.suffix.lower()=='.epub' else None
-            for item in pages or [items[i] for i in chosen_indices(len(items))]:
-                try: data=z.read(item,pwd=pwd)
-                except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開圖片，請檢查密碼或加密格式。') from e
-                name=PurePosixPath(item.filename.replace('\\','/')).name
-                add(name,Path(name).suffix.lower(),data)
     elif p.suffix.lower() in {'.rar','.cbr'}:
         items=rar_list(p,password)
         for i in chosen_indices(len(items)):
@@ -516,18 +600,22 @@ def preview(source,output,password=None, *, tail_only=False):
             content=run([command('unrar'),'p','-inul','-p'+password if password else '-p-','--',str(p),entry],stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout
             name=PurePosixPath(entry.replace('\\','/')).name
             add(name,Path(name).suffix.lower(),content)
-    else:
-        # Nested books are unpacked in a temporary folder.
-        with tempfile.TemporaryDirectory(prefix='comic-preview-') as tmp:
-            files=populate(source,tmp,password)
-            for i in chosen_indices(len(files)):
-                f=files[i]; add(f.name,f.suffix.lower(),f.read_bytes())
     return {'pages':result,'page_count':info['page_count']}
 
 def pack(source,destination,password=None,overwrite=False):
     destination=Path(destination).expanduser().absolute()
+    source_path = Path(source)
     if destination.suffix.lower()!='.rar': raise ComicError('輸出檔案必須是 .rar。')
-    if destination.resolve() == Path(source).resolve(): raise ComicError('輸出不能與來源檔案相同。')
+    def protect_source():
+        if destination.resolve() == source_path.resolve():
+            raise ComicError('輸出不能與來源檔案相同。')
+        try:
+            same_file = destination.samefile(source_path)
+        except FileNotFoundError:
+            return
+        if same_file:
+            raise ComicError('輸出不能與來源檔案相同。')
+    protect_source()
     if destination.exists() and not overwrite: raise ComicError('輸出檔案已存在，請選擇跳過、另存或覆蓋。')
     if not destination.parent.is_dir(): raise ComicError('輸出資料夾不存在。')
     with tempfile.TemporaryDirectory(prefix='comic-pack-') as tmp:
@@ -547,7 +635,10 @@ def pack(source,destination,password=None,overwrite=False):
         try:
             with os.fdopen(fd,'wb') as w, archive.open('rb') as r: copy_pages(r,w); w.flush(); os.fsync(w.fileno())
             checkpoint()
-            if overwrite: os.replace(tmp_dest,destination); tmp_dest=None
+            if overwrite:
+                protect_source()
+                os.replace(tmp_dest,destination)
+                tmp_dest=None
             else:
                 try: install_new(tmp_dest,destination)
                 except FileExistsError as e: raise ComicError('輸出檔案已存在，請選擇跳過、另存或覆蓋。') from e

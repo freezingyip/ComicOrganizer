@@ -1,6 +1,7 @@
 """Copyright-page-only identification and multi-line title safety."""
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -117,6 +118,42 @@ class ColophonIdentificationTests(unittest.TestCase):
         p = page(['http://example.com'])
         p['passes'][1]['lines'] = [line('出版日期／2026年6月', .16), line('版權所有', .11)]
         self.assertEqual(ci._independent_credits(p), {})
+
+    def test_only_disputed_role_needs_review_with_or_without_title(self):
+        p = page(['測試作品 1'], creators=['原作：甲', '漫畫：乙'])
+        other = [dict(row, text='原作：丙') if row['text'] == '原作：甲' else dict(row)
+                 for row in p['passes'][0]['lines']]
+        p['passes'][1]['lines'] = other
+        for ps in p['passes']:
+            ps['lines'] = [*ps['lines'], line('出版日期／2026年6月', .16)]
+        for result in (ci.identify_colophon([p]), ci._independent_credits(p)):
+            self.assertEqual(result['authors'], [{'role': '漫畫', 'name': '乙'}])
+            self.assertEqual(result['author_candidates'], [
+                {'role': '原作', 'name': '甲'}, {'role': '原作', 'name': '丙'},
+            ])
+
+    def test_epub_uses_text_colophon_and_ignores_unmarked_promotion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'sample.epub'
+            for marked in (True, False):
+                with self.subTest(marked=marked):
+                    role = ' role="doc-colophon"' if marked else ''
+                    with zipfile.ZipFile(source, 'w') as book:
+                        book.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
+                        book.writestr('book.opf', '<package><metadata/><manifest><item id="image" href="001.png"/>'
+                                      '<item id="credits" href="credits.xhtml"/></manifest><spine><itemref idref="image"/>'
+                                      '<itemref idref="credits"/></spine></package>')
+                        book.writestr('001.png', b'test page')
+                        book.writestr('credits.xhtml', f'<html><body{role}><p>出版者：東立出版社</p>'
+                                      '<p>原作：甲</p><p>漫畫：乙</p><script>作者：錯誤</script></body></html>')
+                    with patch.object(ci.comic_ocr, 'recognize', return_value={'pages': [{'passes': []}]}):
+                        result = ci.identify(source)
+                    self.assertFalse(result['identified'])
+                    self.assertEqual(result.get('credits_verified', False), marked)
+                    if marked:
+                        self.assertEqual(result['authors'], [{'role': '原作', 'name': '甲'},
+                                                             {'role': '漫畫', 'name': '乙'}])
+                        self.assertNotIn('錯誤', result['evidence_text'])
 
     def test_conflicting_shared_original_subtitle_is_unidentified(self):
         p = page(['BLUE LOCK 藍色監獄', '-EPISODE 止-4'], volume_label='原名：ブルーロック -EPISODE 凪-4')

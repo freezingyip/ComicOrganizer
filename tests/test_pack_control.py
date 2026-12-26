@@ -8,6 +8,17 @@ import comic_backend as b
 
 
 class PackControlTests(unittest.TestCase):
+    def test_source_hard_link_cannot_be_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'original.rar'
+            source.write_bytes(b'original')
+            alias = source.with_name('alias.rar')
+            alias.hardlink_to(source)
+            with self.assertRaisesRegex(b.ComicError, '輸出不能與來源檔案相同'):
+                b.pack(source, alias, overwrite=True)
+            self.assertEqual(source.read_bytes(), b'original')
+            self.assertEqual(alias.read_bytes(), b'original')
+
     def test_no_links_no_clobber(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(b.os, 'link', side_effect=OSError(errno.ENOTSUP, 'no links')):
             src, dst = Path(tmp)/'stage', Path(tmp)/'book.rar'

@@ -3,6 +3,7 @@ import SwiftUI
 import Sparkle
 #endif
 import AppKit
+import Darwin
 import UniformTypeIdentifiers
 
 struct Source: Identifiable {
@@ -19,10 +20,14 @@ struct Source: Identifiable {
     var numberKind = "volume"
     var identifiedTitle = ""
     var identifiedAuthors = ""
+    var identifiedCredits: [CreatorCredit] = []
+    var uncertainCredits: [CreatorCredit] = []
     var identifiedPublisher = ""
     var identificationWarnings: [String] = []
+    var sourceWarnings: [String] = []
     var identifiedPreviewPaths: [String] = []
     var colophonPreviewPath: String?
+    var colophonText: String?
     var identificationAttempted = false
     var manuallyGrouped = false
     var fallbackAuthors = ""
@@ -76,6 +81,7 @@ struct SeriesState {
     var sources: [Source] = []
     var title = ""
     var authors = ""
+    var authorRoleChoices: [String: String] = [:]
     var publisher = ""
     var edition = "電子版"
     var numberKind = "volume"
@@ -84,6 +90,7 @@ struct SeriesState {
     var filenameWarnings: [String] = []
     var previewPaths: [String] = []
     var previewIndex = 0
+    var previewText: String?
     var selectedSource: UUID?
     var results: [String] = []
     var titleEdited = false
@@ -199,41 +206,152 @@ func authorResolution(existing: String, recognized: String, manuallyEdited: Bool
     return (recognized, nil)
 }
 
+struct CreatorCredit {
+    let role: String
+    let name: String
+}
+
+struct AuthorEvidence {
+    let names: String
+    let confirmed: [CreatorCredit]
+    let uncertain: [CreatorCredit]
+
+    init(_ result: [String: Any]) {
+        let authors = result["authors"] as? [[String: Any]] ?? []
+        names = authors.compactMap { $0["name"] as? String }.joined(separator: "×")
+        confirmed = Self.credits(authors)
+        uncertain = Self.credits(result["author_candidates"] as? [[String: Any]] ?? [])
+    }
+
+    private static func credits(_ records: [[String: Any]]) -> [CreatorCredit] {
+        records.compactMap { record in
+            guard let role = record["role"] as? String, !role.isEmpty,
+                  let name = record["name"] as? String, !authorKey(name).isEmpty else { return nil }
+            return CreatorCredit(role: role, name: name)
+        }
+    }
+
+    var isEmpty: Bool { names.isEmpty && uncertain.isEmpty }
+
+    func containsAlternative(for warning: String) -> Bool {
+        uncertain.contains { warning.hasPrefix($0.role + "辨識結果不一致") }
+    }
+}
+
+extension Source {
+    var hasAuthorEvidence: Bool { !authorKey(identifiedAuthors).isEmpty || !uncertainCredits.isEmpty }
+
+    mutating func setAuthorEvidence(_ evidence: AuthorEvidence) {
+        identifiedAuthors = evidence.names
+        identifiedCredits = evidence.confirmed
+        uncertainCredits = evidence.uncertain
+    }
+
+    var authorSourceLabel: String {
+        let unit = numberKind == "chapter" ? "話" : "卷"
+        return volume.isEmpty ? name : "第 \(volume) \(unit)"
+    }
+}
+
 struct AuthorCandidate: Identifiable {
     let name: String
     let sources: [String]
-    var id: String { authorKey(name) }
+    var role: String? = nil
+    var sourceIDs: [UUID] = []
+    var id: String { (role ?? "") + ":" + authorKey(name) }
     var label: String { "\(name)（\(sources.joined(separator: "、"))）" }
 }
 
-func authorCandidates(_ group: [Source]) -> [AuthorCandidate] {
-    let titled = group.filter { !$0.identifiedTitle.isEmpty && !authorKey($0.identifiedAuthors).isEmpty }
-    let credited = group.filter { !authorKey($0.identifiedAuthors).isEmpty }
-    let sources = !titled.isEmpty ? titled : (!credited.isEmpty ? credited : group)
-    let readings = sources.compactMap { source -> (name: String, source: String)? in
-        let name = credited.isEmpty ? source.fallbackAuthors : source.identifiedAuthors
-        guard !authorKey(name).isEmpty else { return nil }
-        let unit = source.numberKind == "chapter" ? "話" : "卷"
-        let label = source.volume.isEmpty ? source.name : "第 \(source.volume) \(unit)"
-        return (name, label)
-    }
+private func authorReadings(_ readings: [(name: String, source: Source)], role: String? = nil) -> [AuthorCandidate] {
     let groups = Dictionary(grouping: readings, by: { authorKey($0.name) })
     return groups.values.compactMap { readings in
         guard let name = readings.first?.name else { return nil }
-        let sources = Set(readings.map(\.source)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        return AuthorCandidate(name: name, sources: sources)
+        let labels = Set(readings.map { $0.source.authorSourceLabel })
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return AuthorCandidate(name: name, sources: labels, role: role, sourceIDs: readings.map { $0.source.id })
     }.sorted { $0.name < $1.name }
 }
 
-func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
-    let choices = authorCandidates(group).map(\.name)
-    guard choices.count > 1 else { return (choices.first ?? "", nil) }
-    let filenames = group.map(\.name)
-    let detail = choices.prefix(4).joined(separator: "、")
-    if let match = choices.first(where: { filenameAuthorsAreConsistent(filenames, with: $0) }) {
-        return (match, "各卷作者辨識為「"+detail+"」，已採用與系列檔名一致的「"+match+"」，請核對。")
+struct SeriesAuthorReview {
+    var value = ""
+    var warning: String?
+    var candidates: [AuthorCandidate] = []
+}
+
+func seriesAuthors(_ group: [Source], roleChoices: [String: String] = [:]) -> SeriesAuthorReview {
+    let titled = group.filter { !$0.identifiedTitle.isEmpty && $0.hasAuthorEvidence }
+    let credited = group.filter(\.hasAuthorEvidence)
+    let trusted = titled.isEmpty ? credited : titled
+    if credited.contains(where: { !$0.identifiedCredits.isEmpty || !$0.uncertainCredits.isEmpty }) || !roleChoices.isEmpty {
+        return roleAuthorReview(credited, group: group, roleChoices: roleChoices)
     }
-    return ("", "各卷作者辨識結果不一致。請核對版權頁後選擇候選作者或自行輸入。")
+
+    let candidates = authorReadings((trusted.isEmpty ? group : trusted).compactMap { source in
+        let name = trusted.isEmpty ? source.fallbackAuthors : source.identifiedAuthors
+        return authorKey(name).isEmpty ? nil : (name, source)
+    })
+    guard candidates.count > 1 else { return SeriesAuthorReview(value: candidates.first?.name ?? "") }
+    if let match = candidates.first(where: { filenameAuthorsAreConsistent(group.map(\.name), with: $0.name) }) {
+        return SeriesAuthorReview(value: match.name, warning: "已採用與系列檔名一致的作者，請核對。", candidates: candidates)
+    }
+    return SeriesAuthorReview(warning: "各卷作者辨識結果不一致。請核對版權頁後選擇候選作者或自行輸入。", candidates: candidates)
+}
+
+private func roleAuthorReview(_ credited: [Source], group: [Source], roleChoices: [String: String]) -> SeriesAuthorReview {
+    let readings = credited.flatMap { source in
+        source.identifiedCredits.map { (credit: $0, source: source, uncertain: false) }
+            + source.uncertainCredits.map { (credit: $0, source: source, uncertain: true) }
+    }
+    let observedRoles = Set(readings.map { $0.credit.role }).union(roleChoices.keys)
+    let preferredRoles = observedRoles.contains("原作") ? ["原作", "漫畫", "角色原案", "作者"] : ["作者", "漫畫", "角色原案"]
+    let roles = preferredRoles.filter(observedRoles.contains) + observedRoles.subtracting(preferredRoles).sorted()
+    let byRole = Dictionary(grouping: readings, by: { $0.credit.role }).mapValues { observations in
+        let titled = observations.filter { !$0.source.identifiedTitle.isEmpty }
+        return titled.isEmpty ? observations : titled
+    }
+    let candidates = roles.map { role in
+        authorReadings((byRole[role] ?? []).map { ($0.credit.name, $0.source) }, role: role)
+    }
+    let uncertainRoles = Set(byRole.values.flatMap { $0 }.filter(\.uncertain).map { $0.credit.role })
+    let taggedAuthors = group.compactMap { metadataFromFilename($0.name)?.authors }.first ?? ""
+    let taggedNames = taggedAuthors.split(separator: "×").map(String.init)
+    // Use filenames only if their complete ordered list agrees with the evidence.
+    let filenameMatch = taggedNames.count == roles.count
+        && filenameAuthorsAreConsistent(group.map(\.name), with: taggedAuthors)
+        && zip(candidates, taggedNames).allSatisfy { values, name in
+            values.contains { authorKey($0.name) == authorKey(name) }
+        }
+    var review = SeriesAuthorReview()
+    var names: [String] = []
+    var pendingRoles: [String] = []
+    var usedFilename = false
+    for (index, role) in roles.enumerated() {
+        let values = candidates[index]
+        let needsReview = values.count > 1 || uncertainRoles.contains(role)
+        if needsReview { review.candidates += values }
+        if let chosen = roleChoices[role] {
+            names.append(chosen)
+        } else if !needsReview, let accepted = values.first {
+            names.append(accepted.name)
+        } else if filenameMatch {
+            names.append(taggedNames[index].trimmingCharacters(in: .whitespacesAndNewlines))
+            usedFilename = true
+        } else {
+            pendingRoles.append(role)
+        }
+    }
+    var usedNames = Set<String>()
+    review.value = names.filter { usedNames.insert(authorKey($0)).inserted }.joined(separator: "×")
+    if !pendingRoles.isEmpty {
+        review.warning = pendingRoles.joined(separator: "、") + "署名待核對。可選候選或直接修改作者欄。"
+    } else if usedFilename {
+        review.warning = "已採用與系列檔名一致的署名，請核對。"
+    }
+    return review
+}
+
+func authorCandidates(_ group: [Source]) -> [AuthorCandidate] {
+    seriesAuthors(group).candidates
 }
 
 func seriesPublishers(_ group: [Source]) -> Set<String> {
@@ -264,15 +382,18 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     }
     @Published var identifying = false
     private var scanControl: ScanControl?
+    private var previewDirectory: URL?
     @Published var preview: NSImage?
     @Published var previewPaths: [String] = []
     @Published var previewIndex = 0
+    @Published var previewText: String?
     @Published var results: [String] = []
     @Published var missing = ""
     @Published var metadataWarnings: [String] = []
     var filenameWarnings: [String] = []
     @Published var titleEdited = false
     @Published var authorsEdited = false
+    @Published private var authorRoleChoices: [String: String] = [:]
     @Published var publisherEdited = false
     @Published var editionEdited = false
     @Published var selectedSource: UUID?
@@ -283,58 +404,103 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     var mergeableSeriesOptions: [SeriesOption] {
         seriesOptions.filter { $0.id != selectedSeries && seriesStates[$0.id]?.numberKind == numberKind }
     }
-    var authorReviewWarning: String? {
-        authorsEdited ? nil : seriesAuthors(sources).warning
-    }
+    var authorReview: SeriesAuthorReview { seriesAuthors(sources, roleChoices: authorRoleChoices) }
+    var authorReviewWarning: String? { authorsEdited ? nil : authorReview.warning }
 
     func chooseAuthor(_ candidate: AuthorCandidate) {
         guard !busy else { return }
-        authors = candidate.name
+        if let role = candidate.role {
+            guard !authorsEdited else { return }
+            authorRoleChoices[role] = candidate.name
+            authors = authorReview.value
+        } else {
+            editAuthors(candidate.name)
+        }
+    }
+
+    func editAuthors(_ value: String) {
+        authors = value
         authorsEdited = true
+        authorRoleChoices = [:]
+    }
+
+    func useRecognizedAuthors() {
+        guard !busy else { return }
+        authorRoleChoices = [:]
+        authorsEdited = false
+        authors = authorReview.value
+    }
+
+    func showAuthorEvidence(_ source: Source) {
+        guard !busy else { return }
+        let index = source.colophonPreviewPath.flatMap { source.identifiedPreviewPaths.firstIndex(of: $0) }
+        guard source.colophonText != nil || index != nil else { return }
+        selectedSource = source.id
+        previewPaths = source.identifiedPreviewPaths
+        previewText = source.colophonText
+        previewIndex = source.colophonText == nil ? (index ?? 0) : -1
+        preview = previewPaths.indices.contains(previewIndex) ? NSImage(contentsOfFile: previewPaths[previewIndex]) : nil
     }
 
     let python = ["/Library/Frameworks/Python.framework/Versions/3.13/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
     var resources: URL { Bundle.main.resourceURL ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath) }
 
-    nonisolated static func run(_ executable: String, _ args: [String]) throws -> [String: Any] {
-        let process = Process(); process.executableURL = URL(fileURLWithPath: executable)
+    deinit {
+        if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
+    }
+
+    nonisolated static func run(_ executable: String, _ args: [String],
+                                control: ScanControl? = nil, timeout: TimeInterval? = nil) throws -> [String: Any] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("comic-process-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = directory.appendingPathComponent("stdout")
+        let errors = directory.appendingPathComponent("stderr")
+        try Data().write(to: output, options: .withoutOverwriting)
+        try Data().write(to: errors, options: .withoutOverwriting)
+        let outputHandle = try FileHandle(forWritingTo: output)
+        defer { try? outputHandle.close() }
+        let errorHandle = try FileHandle(forWritingTo: errors)
+        defer { try? errorHandle.close() }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
         process.environment = ProcessInfo.processInfo.environment.merging(["PYTHONDONTWRITEBYTECODE": "1"]) { _, value in value }
-        let output = Pipe(); let err = Pipe(); process.standardOutput = output; process.standardError = err
+        // The subprocess can write both streams without waiting for the parent to drain a pipe.
+        process.standardOutput = outputHandle
+        process.standardError = errorHandle
         try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let errors = err.fileHandleForReading.readDataToEndOfFile()
+        if timeout != nil || control != nil {
+            let deadline = timeout.map { ProcessInfo.processInfo.systemUptime + $0 } ?? .infinity
+            while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline && control?.isStopped != true {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning {
+                let cancelled = control?.isStopped == true
+                process.terminate()
+                let grace = ProcessInfo.processInfo.systemUptime + 0.5
+                while process.isRunning && ProcessInfo.processInfo.systemUptime < grace {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+                process.waitUntilExit()
+                throw NSError(domain: "ComicOrganizer", code: 8,
+                              userInfo: [NSLocalizedDescriptionKey: cancelled ? "已停止辨識" : "工具執行逾時"])
+            }
+        }
         process.waitUntilExit()
+        let data = try Data(contentsOf: output)
+        let stderr = (try? String(contentsOf: errors, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw NSError(domain: "ComicOrganizer", code: 1, userInfo: [NSLocalizedDescriptionKey: String(data: errors, encoding: .utf8) ?? "工具沒有回傳可讀結果"])
+            throw NSError(domain: "ComicOrganizer", code: 1, userInfo: [NSLocalizedDescriptionKey: stderr.flatMap { $0.isEmpty ? nil : String($0.suffix(1000)) } ?? "工具沒有回傳可讀結果"])
         }
         if process.terminationStatus != 0 || (obj["error"] as? String) != nil {
-            throw NSError(domain: "ComicOrganizer", code: 2, userInfo: [NSLocalizedDescriptionKey: (obj["error"] as? String) ?? (String(data: errors, encoding: .utf8) ?? "處理失敗")])
+            throw NSError(domain: "ComicOrganizer", code: 2, userInfo: [NSLocalizedDescriptionKey: (obj["error"] as? String) ?? stderr.flatMap { $0.isEmpty ? nil : String($0.suffix(1000)) } ?? "處理失敗"])
         }
         return obj
     }
-    // Each identify result is compact JSON. Use a bounded wait so a slow or
-    // damaged source cannot block the whole folder scan indefinitely.
     nonisolated static func runIdentify(_ executable: String, _ args: [String], control: ScanControl, timeout: TimeInterval = 120) throws -> [String: Any] {
-        let process = Process(); process.executableURL = URL(fileURLWithPath: executable); process.arguments = args
-        process.environment = ProcessInfo.processInfo.environment.merging(["PYTHONDONTWRITEBYTECODE": "1"]) { _, value in value }
-        let output = Pipe(), errors = Pipe(); process.standardOutput = output; process.standardError = errors
-        try process.run()
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline && !control.isStopped { Thread.sleep(forTimeInterval: 0.1) }
-        if process.isRunning {
-            process.terminate(); process.waitUntilExit()
-            throw NSError(domain: "ComicOrganizer", code: 8, userInfo: [NSLocalizedDescriptionKey: control.isStopped ? "已停止辨識" : "版權頁辨識逾時"])
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let stderr = errors.fileHandleForReading.readDataToEndOfFile()
-        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw NSError(domain: "ComicOrganizer", code: 9, userInfo: [NSLocalizedDescriptionKey: String(data: stderr, encoding: .utf8) ?? "辨識結果無法讀取"])
-        }
-        guard process.terminationStatus == 0, obj["error"] as? String == nil else {
-            throw NSError(domain: "ComicOrganizer", code: 10, userInfo: [NSLocalizedDescriptionKey: (obj["error"] as? String) ?? "版權頁辨識失敗"])
-        }
-        return obj
+        try run(executable, args, control: control, timeout: timeout)
     }
     private let extensions = ["zip", "cbz", "epub", "pdf", "rar", "cbr"]
     @Published var selectionLabel = ""
@@ -377,16 +543,16 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     }
     func stopIdentifying() {
         scanControl?.stop()
-        status = "正在停止；目前正在辨識的來源完成後，其餘來源會標示為未確認。"
+        status = "正在停止辨識…"
     }
     // Persist all editable and preview state when switching between series.
     func saveCurrentSeries() {
         guard !selectedSeries.isEmpty, seriesStates[selectedSeries] != nil else { return }
         var state = seriesStates[selectedSeries]!
-        state.sources = sources; state.title = title; state.authors = authors
+        state.sources = sources; state.title = title; state.authors = authors; state.authorRoleChoices = authorRoleChoices
         state.publisher = publisher; state.edition = edition; state.numberKind = numberKind; state.missing = missing
         state.metadataWarnings = metadataWarnings; state.filenameWarnings = filenameWarnings
-        state.previewPaths = previewPaths; state.previewIndex = previewIndex; state.selectedSource = selectedSource
+        state.previewPaths = previewPaths; state.previewIndex = previewIndex; state.previewText = previewText; state.selectedSource = selectedSource
         state.results = results; state.titleEdited = titleEdited; state.authorsEdited = authorsEdited
         state.publisherEdited = publisherEdited; state.editionEdited = editionEdited
         state.recognitionAttempted = recognitionAttempted
@@ -396,9 +562,10 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         guard !busy, key != selectedSeries, let next = seriesStates[key] else { return }
         saveCurrentSeries()
         selectedSeries = key; sources = next.sources; title = next.title; authors = next.authors
+        authorRoleChoices = next.authorRoleChoices
         publisher = next.publisher; edition = next.edition; numberKind = next.numberKind; missing = next.missing
         metadataWarnings = next.metadataWarnings; filenameWarnings = next.filenameWarnings
-        previewPaths = next.previewPaths; previewIndex = next.previewIndex; selectedSource = next.selectedSource
+        previewPaths = next.previewPaths; previewIndex = next.previewIndex; previewText = next.previewText; selectedSource = next.selectedSource
         preview = previewPaths.indices.contains(previewIndex) ? NSImage(contentsOfFile: previewPaths[previewIndex]) : nil
         results = next.results; titleEdited = next.titleEdited; authorsEdited = next.authorsEdited
         publisherEdited = next.publisherEdited; editionEdited = next.editionEdited
@@ -432,11 +599,13 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         }
         destination.sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         destination.missing = missingVolumes(destination.sources)
-        if !destination.authorsEdited { destination.authors = seriesAuthors(destination.sources).value }
+        if !destination.authorsEdited {
+            destination.authors = seriesAuthors(destination.sources, roleChoices: destination.authorRoleChoices).value
+        }
         seriesStates[targetKey] = destination
         let oldKey = selectedSeries
         missing = missingVolumes(sources)
-        if !authorsEdited { authors = seriesAuthors(sources).value }
+        if !authorsEdited { authors = authorReview.value }
         saveCurrentSeries()
         if sources.isEmpty {
             seriesStates.removeValue(forKey: oldKey)
@@ -459,7 +628,9 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         let byNumber = Dictionary(grouping: target.sources.indices.filter { !target.sources[$0].volume.isEmpty }, by: { target.sources[$0].volume })
         for duplicates in byNumber.values where duplicates.count > 1 { for i in duplicates { target.sources[i].chosen = false } }
         target.missing = missingVolumes(target.sources)
-        if !target.authorsEdited { target.authors = seriesAuthors(target.sources).value }
+        if !target.authorsEdited {
+            target.authors = seriesAuthors(target.sources, roleChoices: target.authorRoleChoices).value
+        }
         let notice = "已手動合併系列，請核對書名、作者與卷數。"
         if !target.filenameWarnings.contains(notice) { target.filenameWarnings.append(notice) }
         target.metadataWarnings = target.filenameWarnings
@@ -504,7 +675,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         seriesStates[selectedSeries] = current
         sources = current.sources; missing = current.missing
         if !authorsEdited {
-            authors = seriesAuthors(sources).value
+            authors = authorReview.value
             seriesStates[selectedSeries]?.authors = authors
         }
         filenameWarnings = current.filenameWarnings; metadataWarnings = current.metadataWarnings
@@ -546,17 +717,19 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         let paths = urls.map(\.path)
         let path = directory ? first.path : first.deletingLastPathComponent().path
         selectionLabel = urls.count == 1 ? first.path : "已選取 \(urls.count) 個檔案，輸出至各檔案所在的資料夾"
-        busy = true; folder = directory ? path : ""; sources = []; results = []; preview = nil; previewPaths = []; missing = ""
-        selectedSeries = ""; seriesOptions = []; seriesStates = [:]; recognitionAttempted = false
+        busy = true; folder = directory ? path : ""; sources = []; results = []; preview = nil; previewPaths = []; previewText = nil; previewIndex = 0; missing = ""
+        selectedSeries = ""; seriesOptions = []; seriesStates = [:]; recognitionAttempted = false; authorRoleChoices = [:]
         title = URL(fileURLWithPath: path).lastPathComponent; authors = ""; publisher = ""; edition = "電子版"; numberKind = "volume"; metadataWarnings = []; filenameWarnings = []; titleEdited = false; authorsEdited = false; publisherEdited = false; editionEdited = false; status = "正在掃描漫畫來源…"
         let script = resources.appendingPathComponent("comic_backend.py").path
         let identify = resources.appendingPathComponent("comic_identify.py").path
         let py = python
         let control = ScanControl(); scanControl = control; identifying = true
+        if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
         let previewRoot = FileManager.default.temporaryDirectory.appendingPathComponent("comic-organizer-scan-\(UUID().uuidString)")
+        previewDirectory = previewRoot
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let json = try Self.run(py, [script, "scan"] + paths)
+                let json = try Self.run(py, [script, "scan"] + paths, control: control)
                 let raw = json["sources"] as? [[String: Any]] ?? []
                 struct Entry { let source: Source; let series: String?; let confident: Bool; let inferred: Bool }
                 var loaded: [Entry] = []
@@ -565,6 +738,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                     if let chapter = item["chapter"] as? String { volume = chapter } else if let n = item["volume"] as? Int { volume = String(n) } else if let n = item["volume"] as? String { volume = n } else { volume = "" }
                     let name = item["name"] as? String ?? ""
                     var source = Source(path: item["path"] as? String ?? "", name: name, kind: item["kind"] as? String ?? "", volume: volume, count: item["page_count"] as? Int, error: item["error"] as? String, encrypted: item["encrypted"] as? Bool ?? false, numberKind: item["number_kind"] as? String ?? "volume")
+                    source.sourceWarnings = item["source_warnings"] as? [String] ?? []
                     let filenameFields = metadataFromFilename(name)
                     let detected = (item["series"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     source.suggestedSeries = detected.isEmpty ? (filenameFields?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : detected
@@ -589,12 +763,16 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                             let result = try Self.runIdentify(py, [identify, source.path, "--output", previewDir, "--evidence-only"], control: control)
                             source.identifiedPreviewPaths = (result["preview_pages"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
                             source.colophonPreviewPath = result["evidence_path"] as? String
+                            source.colophonText = Self.textEvidence(result)
                             let recognized = (result["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             let verified = (result["identified"] as? Bool ?? false)
                                 && (result["confidence"] as? String ?? "") == "high" && !recognized.isEmpty
                             let creditsVerified = result["credits_verified"] as? Bool ?? false
+                            let authorEvidence = AuthorEvidence(result)
+                            let warnings = (result["warnings"] as? [String] ?? [])
+                                .filter { !authorEvidence.containsAlternative(for: $0) }
                             if verified || creditsVerified {
-                                source.identifiedAuthors = (result["authors"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: "×")
+                                source.setAuthorEvidence(authorEvidence)
                                 source.identifiedPublisher = result["publisher"] as? String ?? ""
                             }
                             if verified {
@@ -602,7 +780,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                                 source.identifiedTitle = recognized
                                 // Chapter numbers come from their explicit chapter evidence.
                                 // For books, prefer the volume printed on this copyright page.
-                                source.identificationWarnings = result["warnings"] as? [String] ?? []
+                                source.identificationWarnings = warnings
                                 if source.numberKind != "chapter" {
                                     if let number = result["volume"] as? String, !number.isEmpty {
                                         source.volume = number
@@ -611,7 +789,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                                     }
                                 }
                             } else {
-                                source.identificationWarnings += result["warnings"] as? [String] ?? []
+                                source.identificationWarnings += warnings
                                 let checked = result["pages_checked"] as? Int ?? 0
                                 let available = result["pages_available"] as? Int ?? 0
                                 if checked > 0 && available > 0 && checked >= available && (result["fallback_eligible"] as? Bool ?? false) && !control.isStopped {
@@ -636,6 +814,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         source.volume = ""
                         source.identificationWarnings.append("未從版權頁確認卷號，請手動輸入。")
                     }
+                    source.identificationWarnings += source.sourceWarnings
                     loaded.append(Entry(source: source, series: verifiedTitle ?? fallbackTitle, confident: verifiedTitle != nil, inferred: fallbackTitle != nil))
                 }
                 DispatchQueue.main.async {
@@ -676,10 +855,13 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         state.sources = group
                         state.numberKind = group.first?.numberKind ?? "volume"
                         state.title = option.title ?? ""
-                        if let previewSource = group.first(where: { $0.colophonPreviewPath != nil })
+                        if let previewSource = group.first(where: { $0.colophonPreviewPath != nil || $0.colophonText != nil })
                             ?? group.first(where: { !$0.identifiedPreviewPaths.isEmpty }) {
                             state.previewPaths = previewSource.identifiedPreviewPaths
-                            if let path = previewSource.colophonPreviewPath {
+                            state.previewText = previewSource.colophonText
+                            if previewSource.colophonText != nil {
+                                state.previewIndex = -1
+                            } else if let path = previewSource.colophonPreviewPath {
                                 state.previewIndex = state.previewPaths.firstIndex(of: path) ?? 0
                             }
                             state.selectedSource = previewSource.id
@@ -718,52 +900,73 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                     if let first = options.first { self.switchSeries(first.id, autoRecognize: !control.isStopped) }
                     else { self.status = "找不到支援的漫畫來源。" }
                 }
-            } catch { DispatchQueue.main.async { self.busy = false; self.identifying = false; self.scanControl = nil; self.status = "掃描失敗：\(error.localizedDescription)" } }
+            } catch { DispatchQueue.main.async { self.busy = false; self.identifying = false; self.scanControl = nil; self.status = control.isStopped ? "已停止掃描。" : "掃描失敗：\(error.localizedDescription)" } }
         }
     }
+    nonisolated private static func textEvidence(_ result: [String: Any]) -> String? {
+        guard let value = result["evidence_text"] as? String,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return value
+    }
+
     func recognize(_ source: Source) {
         guard !busy else { return }
         busy = true; recognitionAttempted = true; selectedSource = source.id; status = "正在擷取並辨識版權頁…"
         let py = python
         let identify = resources.appendingPathComponent("comic_identify.py").path
         let initialTitle = title, initialAuthors = authors, initialPublisher = publisher
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("comic-organizer-preview-\(UUID().uuidString)").path
+        let control = ScanControl()
+        scanControl = control; identifying = true
+        let root = previewDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("comic-organizer-scan-\(UUID().uuidString)")
+        previewDirectory = root
+        let dir = root.appendingPathComponent("retry-\(UUID().uuidString)").path
         var identifyArgs = [identify, source.path, "--output", dir]
         if !source.password.isEmpty { identifyArgs += ["--password", source.password] }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let result = try Self.run(py, identifyArgs)
+                let result = try Self.runIdentify(py, identifyArgs, control: control)
                 let pages = result["preview_pages"] as? [[String: Any]] ?? []
                 let paths = pages.compactMap { $0["path"] as? String }
-                guard !paths.isEmpty else { throw NSError(domain:"ComicOrganizer",code:3,userInfo:[NSLocalizedDescriptionKey:"沒有可供辨識的頁面"]) }
+                let text = Self.textEvidence(result)
+                guard !paths.isEmpty || text != nil else { throw NSError(domain:"ComicOrganizer",code:3,userInfo:[NSLocalizedDescriptionKey:"沒有可供辨識的頁面"]) }
                 let recognized = (result["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let identified = (result["identified"] as? Bool ?? false) && (result["confidence"] as? String ?? "") == "high" && !recognized.isEmpty
                 let creditsVerified = result["credits_verified"] as? Bool ?? false
-                let auth = (result["authors"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: "×")
+                let authorEvidence = AuthorEvidence(result)
+                let auth = authorEvidence.names
                 let publisher = result["publisher"] as? String ?? ""
                 let volume = result["volume"] as? String ?? ""
+                let pageCount = result["page_count"] as? Int
                 let evidence = result["evidence_page"] as? String ?? ""
                 let evidencePath = result["evidence_path"] as? String
                 let matchingPath = evidencePath.flatMap { paths.firstIndex(of: $0) }
                 let matchingLabel = pages.first { ($0["label"] as? String ?? "") == evidence }?["path"] as? String
-                let pageIndex = matchingPath ?? matchingLabel.flatMap { paths.firstIndex(of: $0) } ?? paths.count - 1
-                let warnings = result["warnings"] as? [String] ?? []
+                let pageIndex = text != nil ? -1 : (matchingPath ?? matchingLabel.flatMap { paths.firstIndex(of: $0) } ?? paths.count - 1)
+                let warnings = (result["warnings"] as? [String] ?? [])
+                    .filter { !authorEvidence.containsAlternative(for: $0) } + source.sourceWarnings
                 DispatchQueue.main.async {
-                    self.previewPaths = paths; self.previewIndex = pageIndex
-                    self.preview = NSImage(contentsOfFile: paths[pageIndex])
+                    self.previewPaths = paths; self.previewIndex = pageIndex; self.previewText = text
+                    self.preview = paths.indices.contains(pageIndex) ? NSImage(contentsOfFile: paths[pageIndex]) : nil
                     self.busy = false
+                    self.identifying = false; self.scanControl = nil
                     guard let index = self.sources.firstIndex(where: { $0.id == source.id }) else { return }
                     var updated = self.sources[index]
+                    if let pageCount, pageCount > 0 {
+                        updated.count = pageCount
+                        updated.error = nil
+                        if !source.password.isEmpty { updated.encrypted = false }
+                    }
                     if identified || creditsVerified {
                         updated.identifiedPreviewPaths = paths
                         updated.colophonPreviewPath = evidencePath
+                        updated.colophonText = text
                     }
                     guard identified else {
                         let checked = result["pages_checked"] as? Int ?? 0
                         let available = result["pages_available"] as? Int ?? 0
                         if creditsVerified {
-                            if !auth.isEmpty && (updated.identifiedTitle.isEmpty || updated.identifiedAuthors.isEmpty) {
-                                updated.identifiedAuthors = auth
+                            if !authorEvidence.isEmpty && (updated.identifiedTitle.isEmpty || !updated.hasAuthorEvidence) {
+                                updated.setAuthorEvidence(authorEvidence)
                             }
                             if !publisher.isEmpty && (updated.identifiedTitle.isEmpty || updated.identifiedPublisher.isEmpty) {
                                 updated.identifiedPublisher = publisher
@@ -786,13 +989,13 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                                     var newState = SeriesState(); newState.title = updated.suggestedSeries
                                     newState.publisher = seriesPublishers([updated]).first ?? ""
                                     newState.numberKind = updated.numberKind; newState.previewPaths = paths
-                                    newState.previewIndex = pageIndex; newState.recognitionAttempted = true
+                                    newState.previewIndex = pageIndex; newState.previewText = text; newState.recognitionAttempted = true
                                     newState.filenameWarnings = updated.identificationWarnings
                                     newState.metadataWarnings = newState.filenameWarnings
                                     self.seriesStates[desired] = newState
                                 }
                                 if var target = self.seriesStates[desired] {
-                                    target.previewPaths = paths; target.previewIndex = pageIndex
+                                    target.previewPaths = paths; target.previewIndex = pageIndex; target.previewText = text
                                     target.selectedSource = updated.id; target.recognitionAttempted = true
                                     let publishers = seriesPublishers(target.sources + [updated])
                                     if !target.publisherEdited { target.publisher = publishers.count == 1 ? publishers.first! : "" }
@@ -811,7 +1014,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         }
                         if creditsVerified || (canUseFilename && !updated.manuallyGrouped) {
                             if !self.authorsEdited && self.authors == initialAuthors {
-                                self.authors = seriesAuthors(self.sources).value
+                                self.authors = self.authorReview.value
                             }
                             if !self.publisherEdited && self.publisher == initialPublisher && (creditsVerified || self.publisher.isEmpty) {
                                 let publishers = seriesPublishers(self.sources)
@@ -828,7 +1031,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                     let changedTitle = !updated.identifiedTitle.isEmpty &&
                         copyrightSeriesKey(updated.identifiedTitle) != copyrightSeriesKey(recognized)
                     updated.identifiedTitle = recognized
-                    if changedTitle || !auth.isEmpty { updated.identifiedAuthors = auth }
+                    if changedTitle || !authorEvidence.isEmpty { updated.setAuthorEvidence(authorEvidence) }
                     if changedTitle || !publisher.isEmpty { updated.identifiedPublisher = publisher }
                     if updated.numberKind != "chapter" && !volume.isEmpty { updated.volume = volume }
                     updated.identificationWarnings = warnings
@@ -842,11 +1045,11 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                             self.seriesOptions.append(SeriesOption(id: desired, label: recognized, confident: true, title: recognized))
                             var newState = SeriesState(); newState.title = recognized; newState.authors = auth
                             newState.publisher = publisher; newState.numberKind = updated.numberKind
-                            newState.previewPaths = paths; newState.previewIndex = pageIndex; newState.recognitionAttempted = true
+                            newState.previewPaths = paths; newState.previewIndex = pageIndex; newState.previewText = text; newState.recognitionAttempted = true
                             self.seriesStates[desired] = newState
                         }
                         if var target = self.seriesStates[desired] {
-                            target.previewPaths = paths; target.previewIndex = pageIndex
+                            target.previewPaths = paths; target.previewIndex = pageIndex; target.previewText = text
                             target.selectedSource = updated.id; target.recognitionAttempted = true
                             self.seriesStates[desired] = target
                         }
@@ -864,7 +1067,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                     } else if !self.titleEdited && self.title == initialTitle { self.title = recognized }
                     if !manualConflict {
                         if !self.authorsEdited && self.authors == initialAuthors {
-                            self.authors = seriesAuthors(self.sources).value
+                            self.authors = self.authorReview.value
                         } else if !auth.isEmpty && authorKey(self.authors) != authorKey(auth) {
                             review.append("作者已手動修改，保留輸入內容；版權頁辨識為「\(auth)」。")
                         }
@@ -876,12 +1079,21 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                     self.metadataWarnings = review
                     self.status = review.isEmpty && self.authorReviewWarning == nil ? "辨識完成。請查看版權頁並確認資料。" : "請確認辨識結果，詳見欄位下方提醒。"
                 }
-            } catch { DispatchQueue.main.async { self.busy = false; self.status = "辨識失敗：\(error.localizedDescription)" } }
+            } catch {
+                try? FileManager.default.removeItem(atPath: dir)
+                DispatchQueue.main.async {
+                    self.busy = false; self.identifying = false; self.scanControl = nil
+                    self.status = control.isStopped ? "已停止辨識。" : "辨識失敗：\(error.localizedDescription)"
+                }
+            }
         }
     }
+    var firstPreviewIndex: Int { previewText == nil ? 0 : -1 }
+
     func turnPreview(_ delta: Int) {
         guard !previewPaths.isEmpty else { return }
-        previewIndex = min(max(0,previewIndex + delta),previewPaths.count-1); preview = NSImage(contentsOfFile: previewPaths[previewIndex])
+        previewIndex = min(max(firstPreviewIndex, previewIndex + delta), previewPaths.count - 1)
+        preview = previewPaths.indices.contains(previewIndex) ? NSImage(contentsOfFile: previewPaths[previewIndex]) : nil
     }
     func safePart(_ s: String) -> String { s.trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:"/",with:"／").replacingOccurrences(of:":",with:"：") }
     // Keep chapter identifiers as strings; decimal extras such as 364.2 must
@@ -962,6 +1174,82 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         let n = Int(s.volume) ?? 0
         return "\(metadata)Vol.\(String(format:"%02d", n)).rar"
     }
+
+    struct PackOutputPlan {
+        enum Collision: Equatable {
+            case source, planned, existingFile, existingDirectory
+        }
+
+        private struct FileIdentity: Hashable {
+            let device: UInt64
+            let inode: UInt64
+        }
+
+        private let sourcePaths: Set<String>
+        private let sourceIdentities: Set<FileIdentity>
+        private var reservedOutputs: Set<String> = []
+
+        init(sourcePaths: [String]) {
+            self.sourcePaths = Set(sourcePaths.map(Self.pathKey))
+            sourceIdentities = Set(sourcePaths.compactMap(Self.identity))
+        }
+
+        private static func pathKey(_ path: String) -> String {
+            let target = URL(fileURLWithPath: path).standardizedFileURL
+            let parent = target.deletingLastPathComponent().resolvingSymlinksInPath()
+            let canonical = parent.appendingPathComponent(target.lastPathComponent).path
+                .precomposedStringWithCanonicalMapping
+            let volume = try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            if volume?.volumeSupportsCaseSensitiveNames == true { return canonical }
+            return canonical.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+                .precomposedStringWithCanonicalMapping
+        }
+
+        private static func identity(_ path: String) -> FileIdentity? {
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolved),
+                  let device = attributes[.systemNumber] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+            return FileIdentity(device: device.uint64Value, inode: inode.uint64Value)
+        }
+
+        func protectsSource(at path: String) -> Bool {
+            if sourcePaths.contains(Self.pathKey(path)) { return true }
+            return Self.identity(path).map { sourceIdentities.contains($0) } ?? false
+        }
+
+        func collision(at path: String) -> Collision? {
+            if protectsSource(at: path) { return .source }
+            if reservedOutputs.contains(Self.pathKey(path)) { return .planned }
+            var isDirectory: ObjCBool = false
+            let files = FileManager.default
+            if files.fileExists(atPath: path, isDirectory: &isDirectory) {
+                return isDirectory.boolValue ? .existingDirectory : .existingFile
+            }
+            // A dangling symbolic link already occupies this output name.
+            return (try? files.destinationOfSymbolicLink(atPath: path)) != nil ? .existingFile : nil
+        }
+
+        func availableAlternative(to path: String) -> String {
+            let stem = URL(fileURLWithPath: path).deletingPathExtension().path
+            var number = 2
+            while true {
+                let candidate = "\(stem) (\(number)).rar"
+                if collision(at: candidate) == nil { return candidate }
+                number += 1
+            }
+        }
+
+        mutating func reserve(_ path: String) {
+            reservedOutputs.insert(Self.pathKey(path))
+        }
+    }
+
+    func packOutputPlan() -> PackOutputPlan {
+        let otherSources = seriesStates.filter { $0.key != selectedSeries }.values.flatMap(\.sources)
+        return PackOutputPlan(sourcePaths: (sources + otherSources).map(\.path))
+    }
+
     func pack() {
         guard !busy else { return }
         let chosen = sources.filter(\.chosen)
@@ -976,36 +1264,52 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         }
         struct Job { var source: Source; var destination: String; var overwrite: Bool }
         var jobs: [Job] = []
+        var skipped: [String] = []
+        var outputPlan = packOutputPlan()
         for s in chosen {
             let outputFolder = folder.isEmpty ? URL(fileURLWithPath: s.path).deletingLastPathComponent() : URL(fileURLWithPath: folder)
             let destination = outputFolder.appendingPathComponent(target(s)).path
             var output = destination; var overwrite = false
-            if FileManager.default.fileExists(atPath: destination) {
-                let alert = NSAlert(); alert.messageText = "已存在同名 RAR"; alert.informativeText = "\(URL(fileURLWithPath:destination).lastPathComponent)\n\n選擇要如何處理。"
-                alert.addButton(withTitle:"跳過"); alert.addButton(withTitle:"另存新檔")
-                if URL(fileURLWithPath:destination).standardizedFileURL == URL(fileURLWithPath:s.path).standardizedFileURL {
-                    alert.informativeText = "檔名與來源相同。請另存新檔以保留原檔。\n" + s.name
-                } else { alert.addButton(withTitle:"覆蓋") }
+            if let collision = outputPlan.collision(at: destination) {
+                let filename = URL(fileURLWithPath: destination).lastPathComponent
+                let alert = NSAlert()
+                let allowsOverwrite = collision == .existingFile
+                switch collision {
+                case .source:
+                    alert.messageText = "輸出檔名與已載入的來源相同"
+                    alert.informativeText = "\(filename)\n另存新檔以保留來源。"
+                case .planned:
+                    alert.messageText = "此批已有工作使用相同輸出檔名"
+                    alert.informativeText = filename
+                case .existingFile, .existingDirectory:
+                    alert.messageText = "已存在同名項目"
+                    alert.informativeText = filename
+                }
+                alert.addButton(withTitle: "跳過")
+                alert.addButton(withTitle: "另存新檔")
+                if allowsOverwrite { alert.addButton(withTitle: "覆蓋") }
                 let answer = alert.runModal()
-                if answer == .alertFirstButtonReturn { results.append("跳過：\(s.name)"); continue }
+                if answer == .alertFirstButtonReturn { skipped.append("跳過：\(s.name)"); continue }
                 if answer == .alertSecondButtonReturn {
-                    let ext = URL(fileURLWithPath:destination).deletingPathExtension().path
-                    var i = 2; output = "\(ext) (\(i)).rar"
-                    while FileManager.default.fileExists(atPath:output) { i += 1; output = "\(ext) (\(i)).rar" }
-                } else if answer == .alertThirdButtonReturn {
+                    output = outputPlan.availableAlternative(to: destination)
+                } else if answer == .alertThirdButtonReturn && allowsOverwrite {
                     let confirm = NSAlert(); confirm.alertStyle = .warning; confirm.messageText = "確認覆蓋現有 RAR？"; confirm.informativeText = URL(fileURLWithPath:destination).lastPathComponent; confirm.addButton(withTitle:"覆蓋"); confirm.addButton(withTitle:"取消")
-                    if confirm.runModal() != .alertFirstButtonReturn { continue }; overwrite = true
+                    if confirm.runModal() != .alertFirstButtonReturn { skipped.append("跳過：\(s.name)"); continue }
+                    overwrite = true
                 } else { continue }
             }
+            outputPlan.reserve(output)
             jobs.append(Job(source:s,destination:output,overwrite:overwrite))
         }
+        results = skipped
         guard !jobs.isEmpty else { status = "沒有需要處理的來源。"; return }
         let unit = numberKind == "chapter" ? "話" : "卷"
         let control = FileManager.default.temporaryDirectory.appendingPathComponent("comic-batch-\(UUID().uuidString)")
         do { try Data("run".utf8).write(to: control, options: .withoutOverwriting) }
         catch { status = "無法建立處理工作：\(error.localizedDescription)"; return }
         packControl = control; packState = "run"
-        busy = true; results = []; let py = python; let backend = resources.appendingPathComponent("comic_backend.py").path
+        let protectedSources = outputPlan
+        busy = true; let py = python; let backend = resources.appendingPathComponent("comic_backend.py").path
         DispatchQueue.global(qos:.userInitiated).async {
             var completed = 0
             func cancelled() -> Bool {
@@ -1013,6 +1317,14 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
             }
             for (index,job) in jobs.enumerated() {
                 if cancelled() { break }
+                // Check again after all confirmation dialogs. A path may
+                // have started pointing to a source since planning.
+                if protectedSources.protectsSource(at: job.destination) {
+                    DispatchQueue.main.async {
+                        self.results.append("失敗：\(job.source.name) — 輸出名稱與已載入的來源相同。")
+                    }
+                    continue
+                }
                 DispatchQueue.main.async { self.status = "正在處理 \(index + 1)/\(jobs.count)：\(job.source.name)" }
                 var args = [backend,"pack",job.source.path,"--destination",job.destination,"--control",control.path]
                 if !job.source.password.isEmpty { args += ["--password",job.source.password] }
@@ -1117,12 +1429,28 @@ struct ContentView: View {
                     HStack { Text("書名").frame(width:48,alignment:.leading); TextField("書名",text:Binding(get: { model.title }, set: { model.title = $0; model.titleEdited = true })) }
                     HStack {
                         Text("作者").frame(width:48,alignment:.leading)
-                        TextField("原作×漫畫×角色原案",text:Binding(get: { model.authors }, set: { model.authors = $0; model.authorsEdited = true }))
-                        let candidates = authorCandidates(model.sources)
-                        if candidates.count > 1 {
-                            Menu("候選作者") {
-                                ForEach(candidates) { candidate in
-                                    Button(candidate.label) { model.chooseAuthor(candidate) }
+                        TextField("原作×漫畫×角色原案", text: Binding(get: { model.authors }, set: { model.editAuthors($0) }))
+                        let candidates = model.authorReview.candidates
+                        if !candidates.isEmpty {
+                            Menu("核對署名") {
+                                if model.authorsEdited {
+                                    Button("以辨識結果重設作者") { model.useRecognizedAuthors() }
+                                }
+                                ForEach(Set(candidates.map { $0.role ?? "作者" }).sorted(), id: \.self) { role in
+                                    Section(role) {
+                                        ForEach(candidates.filter { ($0.role ?? "作者") == role }) { candidate in
+                                            Menu(candidate.label) {
+                                                Button("採用「\(candidate.name)」") { model.chooseAuthor(candidate) }
+                                                    .disabled(model.authorsEdited && candidate.role != nil)
+                                                ForEach(model.sources.filter { source in
+                                                    candidate.sourceIDs.contains(source.id)
+                                                        && (source.colophonPreviewPath != nil || source.colophonText != nil)
+                                                }) { source in
+                                                    Button("查看\(source.authorSourceLabel)版權頁") { model.showAuthorEvidence(source) }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }.fixedSize().disabled(model.busy)
                         }
@@ -1135,8 +1463,29 @@ struct ContentView: View {
                         Text(warnings.joined(separator: "；")).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
                     }
                     if let example = model.sources.first(where: { $0.chosen && (model.numberKind == "chapter" ? model.chapterKey($0.volume) != nil : Int($0.volume) != nil) }) { Text("預計檔名：\(model.target(example))").font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-                    ZStack { RoundedRectangle(cornerRadius:6).fill(Color.gray.opacity(0.09)); if let image = model.preview { Image(nsImage:image).resizable().scaledToFit().padding(4) } else { Text("選擇來源旁的「辨識」\n查看版權頁").multilineTextAlignment(.center).foregroundStyle(.secondary) } }.frame(height:260)
-                    HStack { Button("上一頁") { model.turnPreview(-1) }.disabled(model.previewPaths.isEmpty || model.previewIndex == 0); Text(model.previewPaths.isEmpty ? "" : "\(model.previewIndex+1) / \(model.previewPaths.count)"); Button("下一頁") { model.turnPreview(1) }.disabled(model.previewPaths.isEmpty || model.previewIndex >= model.previewPaths.count-1) }
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6).fill(Color.gray.opacity(0.09))
+                        if model.previewIndex == -1, let text = model.previewText {
+                            ScrollView {
+                                Text(text).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                            }
+                        } else if let image = model.preview {
+                            Image(nsImage: image).resizable().scaledToFit().padding(4)
+                        } else {
+                            Text("選擇來源旁的「辨識」\n查看版權頁")
+                                .multilineTextAlignment(.center).foregroundStyle(.secondary)
+                        }
+                    }.frame(height: 260)
+                    HStack {
+                        Button("上一頁") { model.turnPreview(-1) }
+                            .disabled(model.previewIndex <= model.firstPreviewIndex)
+                        Text(model.previewIndex == -1 ? "文字版權頁" :
+                                (model.previewPaths.isEmpty ? "" : "\(model.previewIndex + 1) / \(model.previewPaths.count)"))
+                        Button("下一頁") { model.turnPreview(1) }
+                            .disabled(model.previewPaths.isEmpty || model.previewIndex >= model.previewPaths.count - 1)
+                    }
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 }.frame(minWidth:330,idealWidth:380,maxHeight:.infinity)
             }.frame(maxHeight:.infinity,alignment:.top)

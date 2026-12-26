@@ -234,7 +234,7 @@ def parse_pages(pages: list[dict]) -> tuple[dict, list[str]]:
                 # Never discard weaker evidence: unrelated conflicts are shown.
                 fields["priority"] = 2 if fields["publishers"] else (1 if fields["title"] or fields["branded_publishers"] else 0)
                 candidates.append(fields)
-    metadata = {"title": "", "authors": [], "publisher": ""}
+    metadata = {"title": "", "authors": [], "author_candidates": [], "publisher": ""}
     warnings = []
     if not candidates:
         warnings.append("沒有找到可辨識的版權頁欄位，請查看頁面並手動輸入。")
@@ -270,6 +270,10 @@ def parse_pages(pages: list[dict]) -> tuple[dict, list[str]]:
                 other.append(value)
         if other:
             warnings.append(f"{label}辨識結果不一致：{' / '.join([chosen] + other)}，請確認。")
+            if creator:
+                metadata["author_candidates"].extend(
+                    {"role": label, "name": value} for value in [chosen] + other
+                )
         return chosen
     metadata["title"] = select([(c["title"], c["priority"]) for c in candidates], "書名")
     explicit_publishers = [(p, c["priority"]) for c in candidates if not c["publisher_via_distribution"] for p in c["publishers"]]
@@ -295,7 +299,7 @@ def parse_pages(pages: list[dict]) -> tuple[dict, list[str]]:
         names = [cleanup(n) for n in re.split(r"\s*[×／/]\s*", entry["name"]) if cleanup(n)]
         return bool(names) and all(n in specific for n in names)
     metadata["authors"] = [a for a in metadata["authors"] if not redundant_generic(a)]
-    for label, present in (("書名", metadata["title"]), ("作者", metadata["authors"]), ("出版社", metadata["publisher"])):
+    for label, present in (("書名", metadata["title"]), ("作者", metadata["authors"] or metadata["author_candidates"]), ("出版社", metadata["publisher"])):
         if not present:
             warnings.append(f"未能確認{label}，請手動確認。")
     if errors:

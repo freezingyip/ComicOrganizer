@@ -14,6 +14,7 @@ import re
 import sys
 import tempfile
 import unicodedata
+import zipfile
 
 import comic_backend
 import comic_ocr
@@ -227,13 +228,19 @@ def identify_colophon(pages):
     # This page's general metadata parser may return just the final line of a
     # wrapped title; use only the complete geometry-aware title above.
     warnings = [w for w in warnings if not w.startswith('書名辨識結果不一致') and not w.startswith('未能確認書名')]
-    authors = meta['authors']
-    if not any(a.get('role') == '原作' for a in authors):
-        # On editions using 作者 + 漫畫, place the writer first.
-        authors = sorted(authors, key=lambda a: 0 if a.get('role') == '作者' else 1)
     return {'identified': True, 'confidence': 'high', 'title': entry['title'], 'volume': entry['volume'],
-            'authors': authors, 'publisher': meta['publisher'], 'evidence_page': page.get('label'),
+            **_author_evidence(meta), 'publisher': meta['publisher'], 'evidence_page': page.get('label'),
             'warnings': warnings}
+
+
+def _author_evidence(metadata):
+    alternatives = metadata['author_candidates']
+    disputed_roles = {author['role'] for author in alternatives}
+    authors = [author for author in metadata['authors'] if author['role'] not in disputed_roles]
+    if not any(author['role'] == '原作' for author in authors):
+        # On editions using 作者 + 漫畫, place the writer first.
+        authors.sort(key=lambda author: author['role'] != '作者')
+    return {'authors': authors, 'author_candidates': alternatives}
 
 
 def _credit_passes(page):
@@ -261,15 +268,74 @@ def _independent_credits(page):
     meta, warnings = comic_ocr.parse_pages([{**page, 'passes': passes}])
     # Preserve a field only when the eligible passes agree on it.
     publisher = meta['publisher'] if not any(w.startswith('出版社辨識結果不一致') for w in warnings) else ''
-    authors = meta['authors'] if not any(
-        w.startswith(role + '辨識結果不一致') for role in comic_ocr.ROLE_ORDER for w in warnings
-    ) else []
-    if not authors and not publisher:
+    evidence = _author_evidence(meta)
+    if not evidence['authors'] and not evidence['author_candidates'] and not publisher:
         return {}
-    if not any(a['role'] == '原作' for a in authors):
-        authors = sorted(authors, key=lambda a: a['role'] != '作者')
-    return {'credits_verified': True, 'authors': authors, 'publisher': publisher,
+    return {'credits_verified': True, **evidence, 'publisher': publisher,
             'evidence_page': page.get('label')}
+
+
+def _epub_text_credits(source, password):
+    """Read a small set of local XHTML pages without rendering or fetching resources."""
+    if Path(source).suffix.lower() != '.epub':
+        return {}
+    pwd = password.encode('utf-8') if password else None
+    candidates = []
+    with zipfile.ZipFile(source) as archive:
+        try:
+            _, spine = comic_backend.epub_documents(archive, pwd)
+        except comic_backend._EPUB_PARSE_ERRORS:
+            return {}
+        for name in dict.fromkeys(spine[-comic_backend.OCR_PAGE_LIMIT:]):
+            if not name or not name.lower().endswith(('.html', '.xhtml', '.htm')):
+                continue
+            try:
+                document = comic_backend.epub_xml(archive, name, pwd)
+            except comic_backend._EPUB_PARSE_ERRORS:
+                continue
+            body = document.find('.//{*}body')
+            if body is None:
+                continue
+            text = []
+            skip = {'script', 'style', 'svg', 'template'}
+            blocks = {'address', 'article', 'br', 'div', 'h1', 'h2', 'h3', 'li', 'p', 'section', 'td', 'tr'}
+
+            def visible(node):
+                tag = node.tag.rsplit('}', 1)[-1]
+                if tag in skip or 'hidden' in node.attrib:
+                    return
+                if tag in blocks:
+                    text.append('\n')
+                text.append(node.text or '')
+                for child in node:
+                    visible(child)
+                    text.append(child.tail or '')
+                if tag in blocks:
+                    text.append('\n')
+
+            try:
+                visible(body)
+            except RecursionError:
+                continue
+            rows = [comic_ocr.cleanup(row) for row in ''.join(text).splitlines()]
+            rows = [row for row in rows if row]
+            if not rows or len(rows) > 160 or sum(map(len, rows)) > 5000:
+                continue
+            fields = comic_ocr._page_fields([{'text': row} for row in rows])
+            marked = any('colophon' in node.get('{http://www.idpf.org/2007/ops}type', '').split()
+                         or node.get('role') == 'doc-colophon' for node in body.iter())
+            has_print_evidence = any(_COPYRIGHT_MARKER.search(row) for row in rows) and any(
+                _PUBLICATION_DATE.search(row) for row in rows
+            )
+            if not fields['authors'] or not (has_print_evidence or
+                    (marked and fields['publishers'] and not fields['publisher_via_distribution'])):
+                continue
+            page = {'label': Path(name).name, 'passes': [{'lines': [{'text': row} for row in rows]}]}
+            meta, warnings = comic_ocr.parse_pages([page])
+            publisher = meta['publisher'] if not any(w.startswith('出版社辨識結果不一致') for w in warnings) else ''
+            candidates.append({'credits_verified': True, **_author_evidence(meta), 'publisher': publisher,
+                               'evidence_page': page['label'], 'evidence_text': '\n'.join(rows)})
+    return candidates[0] if len(candidates) == 1 else {}
 
 
 def identify(source, password=None, output=None, evidence_only=False):
@@ -315,6 +381,7 @@ def identify(source, password=None, output=None, evidence_only=False):
                 identified['evidence_path'] = candidate['path'] if output else None
                 identified['pages_checked'] = len(checked)
                 identified['pages_available'] = len(preview_pages)
+                identified['page_count'] = info.get('page_count')
                 return identified
             if identified['confidence'] == 'uncertain':
                 uncertain.extend(identified.get('warnings', []))
@@ -337,11 +404,20 @@ def identify(source, password=None, output=None, evidence_only=False):
                 result.update(credits)
                 result['evidence_path'] = path if output else None
                 result['warnings'].append('已讀取版權頁可確認的署名或出版社，請核對系列書名。')
+        if not credit_pages:
+            try:
+                embedded = _epub_text_credits(source, password)
+            except (OSError, zipfile.BadZipFile):
+                embedded = {}
+            if embedded:
+                result.update(embedded)
+                result['warnings'].append('已從 EPUB 的文字版權頁讀取署名，請核對系列書名。')
         result['pages_checked'] = len(checked)
         result['pages_available'] = len(preview_pages)
+        result['page_count'] = info.get('page_count')
         # A failed OCR pass is not evidence that the page lacks a colophon.
         # Keep that case separate from successfully checking all candidates.
-        result['fallback_eligible'] = bool(preview_pages) and not errors
+        result['fallback_eligible'] = bool(preview_pages) and (not errors or bool(result.get('evidence_text')))
         return result
 
 
