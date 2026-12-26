@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Local comic scanning and RAR creation. JSON on stdout; progress on stderr."""
+"""Local comic scanning and RAR creation with JSON results."""
 from __future__ import annotations
 import argparse
+from dataclasses import dataclass
 import errno
 import signal
 import time
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 OCR_PAGE_LIMIT = 4
@@ -170,6 +172,22 @@ def command(name):
 
 # The GUI starts one backend process per volume with a shared batch state.
 _control = None
+_progress_file = None
+
+
+def report_progress(stage, done=None, total=None):
+    if _progress_file is None:
+        return
+    # Limit writes during page-by-page work. A progress update must never
+    # change a pack outcome if the UI has already gone away.
+    if done is not None and done not in (1, total) and done % 10 != 0:
+        return
+    staging = _progress_file.with_suffix('.tmp')
+    try:
+        staging.write_text(json.dumps({'stage': stage, 'done': done, 'total': total}), encoding='utf-8')
+        os.replace(staging, _progress_file)
+    except OSError:
+        pass
 
 class PackCancelled(ComicError):
     pass
@@ -362,17 +380,139 @@ def copy_nested_book(z, entry, target, password):
     except (RuntimeError, NotImplementedError) as e:
         raise ComicError('無法解開內層檔案，請檢查密碼或加密格式。') from e
 
-def rar_list(path,password=None):
-    argv=[command('unrar'),'lb','-c-','-p'+password if password else '-p-','--',str(path)]
+def unrar(action, path, password=None, entries=(), *, stdout=subprocess.PIPE):
+    # Disable archive comments, local configuration, and filename list files.
+    switches = ['-inul'] if action == 'p' else ['-c-']
+    argv = [command('unrar'), action, '-cfg-', '-@', *switches,
+            '-p' + password if password else '-p-', '--', str(path), *entries]
     try:
-        result=run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        return run(argv, stdout=stdout, stderr=subprocess.PIPE).stdout
     except ComicError as exc:
         cause = exc.__cause__
         if isinstance(cause, subprocess.CalledProcessError) and cause.returncode == 11:
             raise PasswordRequired('RAR 需要密碼或密碼錯誤。') from exc
         raise
-    names=result.stdout.decode('utf-8','replace').splitlines()
+
+
+def rar_list(path,password=None):
+    names=unrar('lb',path,password).decode('utf-8','replace').split('\n')
     return sorted((n for n in names if is_image(n)),key=natural)
+
+
+@dataclass(frozen=True)
+class RarPage:
+    name: str
+    size: int | None = None
+    crc: int | None = None
+    encrypted: bool = False
+
+
+def rar_technical_pages(data):
+    """Parse regular image entries in the archive's physical order."""
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    entries = []
+    record = None
+    for line in text.split('\n'):
+        field = re.fullmatch(r' +([A-Za-z][A-Za-z0-9 ]*): (.*)', line)
+        if not field:
+            continue
+        key, value = field.groups()
+        if key == 'Name':
+            record = {'Name': value}
+            entries.append(record)
+        elif record is not None:
+            record[key] = value
+    if not entries or any('Type' not in record for record in entries):
+        return None
+    pages = []
+    for entry in entries:
+        if entry['Type'] == 'Directory' or not is_image(entry['Name']):
+            continue
+        if entry['Type'] != 'File':
+            raise ComicError('RAR 包含無法作為圖片讀取的特殊項目。')
+        size = entry.get('Size', '')
+        crc = entry.get('CRC32', '')
+        encrypted = 'encrypted' in entry.get('Flags', '').casefold().split() or 'CRC32 MAC' in entry
+        pages.append(RarPage(entry['Name'], int(size) if re.fullmatch(r'[0-9]+', size) else None,
+                             int(crc, 16) if re.fullmatch(r'[0-9a-fA-F]{8}', crc) else None, encrypted))
+    return pages
+
+
+def rar_pages(path, password=None):
+    try:
+        data = unrar('lt', path, password)
+    except (PackCancelled, PasswordRequired):
+        raise
+    except ComicError:
+        # Older or alternative UnRAR builds may not support technical listing.
+        data = b''
+    pages = rar_technical_pages(data)
+    if pages is not None:
+        return pages
+    return [RarPage(name) for name in rar_list(path, password)]
+
+
+class RarStreamMismatch(ComicError):
+    pass
+
+
+def copy_rar_page(source, destination, size, crc):
+    actual_crc = 0
+    remaining = size
+    while remaining:
+        checkpoint()
+        chunk = source.read(min(1024 * 1024, remaining))
+        if not chunk:
+            raise RarStreamMismatch('RAR 圖片大小與來源清單不符。')
+        destination.write(chunk)
+        remaining -= len(chunk)
+        actual_crc = zlib.crc32(chunk, actual_crc)
+    if actual_crc != crc:
+        raise RarStreamMismatch('RAR 圖片內容與來源清單不符。')
+
+
+def extract_rar(path, directory, pages, password):
+    ordered = sorted(pages, key=lambda page: natural(page.name))
+    names = flat_page_names([PurePosixPath(page.name.replace('\\', '/')).name for page in ordered])
+    by_entry = dict(zip((page.name for page in ordered), names))
+    if len(by_entry) != len(pages):
+        raise ComicError('RAR 內有完全相同的圖片路徑，無法分別讀取。')
+    if any('*' in page.name or '?' in page.name for page in pages):
+        raise ComicError('RAR 內的圖片檔名包含萬用字元，無法確認解壓結果。')
+
+    if (len(pages) > 1
+            and all(page.size is not None and page.crc is not None and not page.encrypted for page in pages)
+            and sum(len(os.fsencode(page.name)) + 1 for page in pages) <= 60_000):
+        # Read one binary stream in archive order, then verify the size and
+        # checksum of every slice before publishing any extracted page.
+        try:
+            with tempfile.TemporaryFile(dir=directory) as stream, tempfile.TemporaryDirectory(dir=directory) as staged:
+                unrar('p', path, password, [page.name for page in pages], stdout=stream)
+                stream.seek(0)
+                for index, page in enumerate(pages, 1):
+                    with (Path(staged) / by_entry[page.name]).open('xb') as dest:
+                        copy_rar_page(stream, dest, page.size, page.crc)
+                    report_progress('extract', index, len(pages))
+                if stream.read(1):
+                    raise RarStreamMismatch('RAR 含有未能對應的圖片資料。')
+                for name in names:
+                    checkpoint()
+                    (Path(staged) / name).rename(directory / name)
+            return
+        except RarStreamMismatch:
+            # Fall back when this build returns a different binary stream order.
+            report_progress('extract')
+
+    for index, (page, name) in enumerate(zip(ordered, names), 1):
+        with (directory / name).open('xb') as dest:
+            unrar('p', path, password, [page.name], stdout=dest)
+        if page.size is not None and (directory / name).stat().st_size != page.size:
+            raise ComicError('RAR 圖片大小與來源清單不符。')
+        report_progress('extract', index, len(pages))
+
 
 def folder_images(path):
     images=[]
@@ -386,7 +526,7 @@ def zip_password(z, items, password):
     if encrypted and not password: raise ComicError('此壓縮檔需要密碼。')
     return password.encode('utf-8') if password else None
 
-def describe(path,password=None):
+def describe(path,password=None, *, include_rar_pages=False):
     p=Path(path)
     if not p.exists(): raise ComicError('找不到來源檔案。')
     if p.is_symlink(): raise ComicError('不處理符號連結。')
@@ -426,9 +566,15 @@ def describe(path,password=None):
                 raise PasswordRequired('PDF 需要密碼或密碼錯誤。')
             return {'kind':'pdf','page_count':len(doc),'encrypted':encrypted and not password}
     if suffix in {'.rar','.cbr'}:
-        items=rar_list(p,password)
-        if not items: raise ComicError('RAR 中找不到圖片，或檔案需要密碼。')
-        return {'kind':suffix[1:],'page_count':len(items),'encrypted':None}
+        pages = rar_pages(p, password)
+        if not pages: raise ComicError('RAR 中找不到圖片，或檔案需要密碼。')
+        encrypted = any(page.encrypted for page in pages)
+        if encrypted and not password:
+            raise PasswordRequired('RAR 需要密碼。', len(pages))
+        info = {'kind':suffix[1:],'page_count':len(pages),'encrypted':encrypted and not password}
+        if include_rar_pages:
+            info['rar_pages'] = pages
+        return info
     raise ComicError('不支援的來源格式。')
 
 def scan_directory(root):
@@ -483,24 +629,26 @@ def flat_page_names(names):
 
 def populate(source, directory, password=None):
     p=Path(source)
-    info=describe(p,password)
+    info=describe(p,password,include_rar_pages=True)
     d=Path(directory)
     if p.is_dir():
         entries=folder_images(p)
         names=flat_page_names([e.name for e in entries])
-        for item,name in zip(entries,names):
+        for index, (item, name) in enumerate(zip(entries, names), 1):
             with item.open('rb') as src, (d/name).open('xb') as dst:
                 copy_pages(src, dst)
+            report_progress('extract', index, len(entries))
     elif "." + info["kind"] in ZIP_EXTS:
         with zipfile.ZipFile(p) as z:
             entries, _, _ = zip_page_plan(z, p.suffix.lower(), password)
             if entries:
                 names=flat_page_names([PurePosixPath(e.filename.replace('\\','/')).name for e in entries])
                 pwd=zip_password(z,entries,password)
-                for item,name in zip(entries,names):
+                for index, (item, name) in enumerate(zip(entries, names), 1):
                     try:
                         with z.open(item,pwd=pwd) as a, (d/name).open('xb') as b: copy_pages(a,b)
                     except (RuntimeError,NotImplementedError) as e: raise ComicError('無法解開圖片，請檢查密碼或加密格式。') from e
+                    report_progress('extract', index, len(entries))
             else:
                 inner=nested_entry(z)
                 if not inner: raise ComicError('找不到可處理的內層電子書。')
@@ -516,17 +664,9 @@ def populate(source, directory, password=None):
                 checkpoint()
                 # A rendered page includes text, vector art, and all images.
                 page.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).save(str(d/f'{i+1:04}.jpg'), jpg_quality=95)
-                if (i+1)%25==0: print(f'正在轉換 PDF：{i+1}/{len(doc)}',file=sys.stderr,flush=True)
+                report_progress('extract', i+1, len(doc))
     elif p.suffix.lower() in {'.rar','.cbr'}:
-        entries=rar_list(p,password)
-        # unrar p cannot distinguish two entries with the same full path.
-        if len(set(entries)) != len(entries):
-            raise ComicError('RAR 內有完全相同的圖片路徑，無法分別讀取。')
-        names=flat_page_names([PurePosixPath(x.replace('\\','/')).name for x in entries])
-        for entry,name in zip(entries,names):
-            # Extract to stdout rather than trusting archive paths on disk.
-            with (d/name).open('xb') as dest:
-                run([command('unrar'),'p','-inul','-p'+password if password else '-p-','--',str(p),entry],stdout=dest,stderr=subprocess.PIPE)
+        extract_rar(p, d, info['rar_pages'], password)
     else: raise ComicError('不支援的來源格式。')
     files=sorted((f for f in d.iterdir() if f.is_file()),key=lambda f:natural(f.name))
     if not files: raise ComicError('沒有可打包的圖片。')
@@ -581,7 +721,7 @@ def preview(source,output,password=None, *, tail_only=False, _nested_depth=0):
         if warnings:
             info['source_warnings'] = warnings
         return info
-    info=describe(p,password)
+    info=describe(p,password,include_rar_pages=True)
     if info['page_count'] == 0: raise ComicError('找不到可預覽的圖片。')
     if p.suffix.lower()=='.pdf' and p.is_file():
         fitz=get_pdf()
@@ -594,10 +734,12 @@ def preview(source,output,password=None, *, tail_only=False, _nested_depth=0):
         for i in chosen_indices(len(files)):
             f=files[i]; add(f.name,f.suffix.lower(),f.read_bytes())
     elif p.suffix.lower() in {'.rar','.cbr'}:
-        items=rar_list(p,password)
+        items=sorted((page.name for page in info['rar_pages']), key=natural)
+        if len(set(items)) != len(items) or any('*' in name or '?' in name for name in items):
+            raise ComicError('RAR 內的圖片路徑無法唯一對應，請先核對檔案。')
         for i in chosen_indices(len(items)):
             entry=items[i]
-            content=run([command('unrar'),'p','-inul','-p'+password if password else '-p-','--',str(p),entry],stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout
+            content=unrar('p',p,password,[entry])
             name=PurePosixPath(entry.replace('\\','/')).name
             add(name,Path(name).suffix.lower(),content)
     return {'pages':result,'page_count':info['page_count']}
@@ -620,12 +762,12 @@ def pack(source,destination,password=None,overwrite=False):
     if not destination.parent.is_dir(): raise ComicError('輸出資料夾不存在。')
     with tempfile.TemporaryDirectory(prefix='comic-pack-') as tmp:
         stage=Path(tmp)/'pages'; stage.mkdir()
-        print('正在整理圖片…',file=sys.stderr,flush=True)
+        report_progress('extract')
         files=populate(source,stage,password)
         archive=Path(tmp)/'result.rar'
-        print(f'正在壓縮 {len(files)} 頁…',file=sys.stderr,flush=True)
+        report_progress('compress')
         run([command('rar'),'a','-idq','-rr3','-m5','-ep','--',str(archive)]+[f.name for f in files],cwd=stage,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-        print('正在檢查壓縮檔…',file=sys.stderr,flush=True)
+        report_progress('verify')
         run([command('rar'),'t','-idq','--',str(archive)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         listed=rar_list(archive)
         if sorted(listed,key=natural)!=sorted([f.name for f in files],key=natural): raise ComicError('壓縮檔的圖片清單與來源不符。')
@@ -633,6 +775,7 @@ def pack(source,destination,password=None,overwrite=False):
         # an existing file unless overwrite was explicitly chosen.
         fd,tmp_dest=tempfile.mkstemp(prefix='.comic-',suffix='.rar',dir=destination.parent)
         try:
+            report_progress('save')
             with os.fdopen(fd,'wb') as w, archive.open('rb') as r: copy_pages(r,w); w.flush(); os.fsync(w.fileno())
             checkpoint()
             if overwrite:
@@ -647,12 +790,12 @@ def pack(source,destination,password=None,overwrite=False):
     return {'archive':str(destination),'page_count':len(files),'bytes':destination.stat().st_size}
 
 def main():
-    global _control
+    global _control, _progress_file
     parser=argparse.ArgumentParser()
     sub=parser.add_subparsers(dest='action',required=True)
     s=sub.add_parser('scan');s.add_argument('selection',nargs='+')
     s=sub.add_parser('preview');s.add_argument('source');s.add_argument('--output',required=True);s.add_argument('--password')
-    s=sub.add_parser('pack');s.add_argument('source');s.add_argument('--destination',required=True);s.add_argument('--password');s.add_argument('--overwrite',action='store_true');s.add_argument('--control')
+    s=sub.add_parser('pack');s.add_argument('source');s.add_argument('--destination',required=True);s.add_argument('--password');s.add_argument('--overwrite',action='store_true');s.add_argument('--control');s.add_argument('--progress-file')
     args=parser.parse_args()
     try:
         if args.action=='scan': result=scan_selection(args.selection)
@@ -660,6 +803,8 @@ def main():
         else:
             if args.control:
                 _control = Path(args.control)
+            if args.progress_file:
+                _progress_file = Path(args.progress_file)
             checkpoint()
             result=pack(args.source,args.destination,args.password,args.overwrite)
         print(json.dumps({'ok':True,**result},ensure_ascii=False))

@@ -155,6 +155,45 @@ class ColophonIdentificationTests(unittest.TestCase):
                                                              {'role': '漫畫', 'name': '乙'}])
                         self.assertNotIn('錯誤', result['evidence_text'])
 
+    def test_epub_text_adds_missing_credits_without_overriding_image_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'example.epub'
+            for title, creator, marked, merge in [
+                ('測試作品 1', '甲', True, True),
+                ('測試作品 1', '丙', True, True),
+                ('其他作品 1', '錯誤署名', True, False),
+                ('測試作品 2', '錯誤署名', True, False),
+                (None, '錯誤署名', False, False),
+            ]:
+                with self.subTest(title=title, creator=creator, marked=marked):
+                    with zipfile.ZipFile(source, 'w') as archive:
+                        archive.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
+                        archive.writestr('book.opf', '<package><manifest><item id="scan" href="001.png"/>'
+                                         '<item id="text" href="credits.xhtml"/></manifest><spine><itemref idref="scan"/>'
+                                         '<itemref idref="text"/></spine></package>')
+                        archive.writestr('001.png', b'image')
+                        mark = ' role="doc-colophon"' if marked else ''
+                        heading = '' if title is None else f'<p>書名：{title}</p>'
+                        archive.writestr('credits.xhtml', f'<html><body{mark}>{heading}<p>出版者：東立出版社</p>'
+                                         f'<p>原作：{creator}</p><p>漫畫：乙</p>'
+                                         '<p>出版日期：2025年6月</p><p>版權所有</p></body></html>')
+                    fixture = page(['測試作品 1'], creators=['原作：甲'])
+                    with patch.object(ci.comic_ocr, 'recognize', return_value={'pages': [fixture]}):
+                        result = ci.identify(source, output=root / 'preview')
+                    self.assertTrue(result['identified'])
+                    self.assertEqual((result['title'], result['volume']), ('測試作品', '1'))
+                    self.assertEqual(result['pages_checked'], 1)
+                    self.assertTrue(Path(result['evidence_path']).is_file())
+                    self.assertEqual(bool(result.get('evidence_text')), merge)
+                    if merge and creator == '丙':
+                        self.assertEqual(result['authors'], [{'role': '漫畫', 'name': '乙'}])
+                        self.assertEqual([a['name'] for a in result['author_candidates']], ['甲', '丙'])
+                    elif merge:
+                        self.assertEqual([a['name'] for a in result['authors']], ['甲', '乙'])
+                    else:
+                        self.assertEqual([a['name'] for a in result['authors']], ['甲'])
+
     def test_conflicting_shared_original_subtitle_is_unidentified(self):
         p = page(['BLUE LOCK 藍色監獄', '-EPISODE 止-4'], volume_label='原名：ブルーロック -EPISODE 凪-4')
         r = ci.identify_colophon([p])

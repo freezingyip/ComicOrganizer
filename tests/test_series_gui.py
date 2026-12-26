@@ -84,7 +84,8 @@ class SeriesGuiTests(unittest.TestCase):
                 precondition(m.sources.count == 1)
                 m.mergeUnknownSources()
                 precondition(m.sources.count == 2 && m.seriesOptions.count == 3)
-                precondition(m.sources.allSatisfy { !$0.chosen && $0.volume.isEmpty })
+                precondition(m.sources.allSatisfy { !$0.chosen && $0.encrypted })
+                precondition(Set(m.sources.map { $0.volume }) == Set(["1", "2"]))
                 m.sources[0].volume = "1"; m.sources[0].chosen = true
                 let moved=m.sources[0]; m.moveSource(moved,to:second)
                 precondition(m.selectedSeries == second && m.sources.count == 2)
@@ -98,7 +99,8 @@ class SeriesGuiTests(unittest.TestCase):
             ''')
             (d / "test.swift").write_text(source)
             subprocess.run(["swiftc","-module-cache-path","/tmp/comic-swift-cache","-parse-as-library",str(d / "test.swift"),"-o",str(d / "test")],check=True,capture_output=True,text=True)
-            result=subprocess.run([str(d / "test"),str(d)],check=True,capture_output=True,text=True,timeout=30)
+            result=subprocess.run([str(d / "test"),str(d)],capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("PASS",result.stdout)
 
 if __name__ == '__main__': unittest.main()

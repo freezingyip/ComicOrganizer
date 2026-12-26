@@ -31,7 +31,7 @@ class ChapterGuiTests(unittest.TestCase):
                 precondition(model.seriesOptions.allSatisfy { !$0.confident && !$0.inferred })
                 precondition(model.title == "" && model.numberKind == "chapter")
                 model.mergeUnknownSources()
-                precondition(model.sources.count == 3 && model.sources.allSatisfy { $0.chosen })
+                precondition(model.sources.count == 3 && model.sources.allSatisfy { !$0.chosen && $0.encrypted })
                 model.title="BLUE LOCK"
                 let chapter = model.sources.first { $0.volume == "364.2" }!
                 model.authors=""; model.publisher=""; model.edition=""
@@ -51,7 +51,8 @@ class ChapterGuiTests(unittest.TestCase):
             (d/"test.swift").write_text(source)
             compiled=subprocess.run(["swiftc","-module-cache-path",str(Path(tempfile.gettempdir())/"comic-swift-cache"),"-parse-as-library",str(d/"test.swift"),"-o",str(d/"test")],capture_output=True,text=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            result=subprocess.run([str(d/"test"),str(d)],check=True,capture_output=True,text=True,timeout=30)
+            result=subprocess.run([str(d/"test"),str(d)],capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("PASS",result.stdout)
 
 if __name__ == "__main__": unittest.main()

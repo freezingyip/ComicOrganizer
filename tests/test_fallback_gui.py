@@ -75,18 +75,18 @@ class FilenameFallbackTests(unittest.TestCase):
                    'page_count':7, 'error':None, 'encrypted':True}
             payload = json.dumps({'ok':True,'sources':[row]}, ensure_ascii=False)
             (d/'comic_backend.py').write_text("import json,sys\nprint("+repr(payload)+" if sys.argv[1]=='scan' else json.dumps({'ok':True,'pages':[{'path':'/tmp/no-such-preview.png','label':'page'}]}))\n")
-            (d/'comic_identify.py').write_text("import json\nprint(json.dumps({'ok':True,'identified':False,'confidence':'none','title':'','pages_checked':4,'pages_available':4,'fallback_eligible':True,'warnings':[],'preview_pages':[{'path':'/tmp/no-such-preview.png','label':'page'}]}))\n")
+            (d/'comic_identify.py').write_text("import json\nprint(json.dumps({'ok':True,'identified':False,'confidence':'none','title':'','pages_checked':4,'pages_available':4,'page_count':7,'fallback_eligible':True,'warnings':[],'preview_pages':[{'path':'/tmp/no-such-preview.png','label':'page'}]}))\n")
             source=(ROOT/'ComicOrganizer/ComicOrganizer.swift').read_text().replace('@main struct ComicOrganizerApp:', 'struct ComicOrganizerApp:')
             source += textwrap.dedent('''
             @main struct RetryFallback {
               @MainActor static func main() async {
                 let m=Model(); m.scan(CommandLine.arguments[1])
                 for _ in 0..<400 { if !m.busy { break }; try? await Task.sleep(nanoseconds:50_000_000) }
-                precondition(!m.busy && m.title == "" && m.sources[0].volume == "")
+                precondition(!m.busy && m.title == "" && m.sources[0].volume == "2" && m.sources[0].encrypted)
                 m.sources[0].password = "password"; m.recognize(m.sources[0])
                 for _ in 0..<400 { if !m.busy { break }; try? await Task.sleep(nanoseconds:50_000_000) }
                 precondition(!m.busy && m.title == "作品" && m.authors == "作者" && m.publisher == "東立")
-                precondition(m.sources[0].volume == "2" && m.seriesOptions[0].inferred)
+                precondition(m.sources[0].volume == "2" && !m.sources[0].encrypted && m.seriesOptions[0].inferred)
                 precondition(m.metadataWarnings.contains { $0.contains("推測") })
                 print("PASS")
               }
@@ -152,7 +152,7 @@ class FilenameFallbackTests(unittest.TestCase):
                         m.sources[0].password = "password"
                         m.recognize(m.sources[0]); await idle(m)
                         precondition(m.selectedSeries == unknown.id)
-                        precondition(m.title.isEmpty && m.sources[0].volume.isEmpty)
+                        precondition(m.title.isEmpty && m.sources[0].volume == "2")
                         precondition(m.authors == "獨立署名" && m.publisher == "尖端")
                         precondition(m.previewPaths[m.previewIndex] == "/tmp/colophon.png")
                         print("PASS")

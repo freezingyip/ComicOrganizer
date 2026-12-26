@@ -22,6 +22,15 @@ class ProcessOutputTests(unittest.TestCase):
         let bounded = try Model.runIdentify("/usr/bin/python3", args, control: ScanControl(), timeout: 5)
         precondition((plain["payload"] as? String)?.count == 1_000_000)
         precondition((bounded["payload"] as? String)?.count == 1_000_000)
+        var polls = 0
+        let observed = try Model.run("/usr/bin/python3", ["-c", "import time; time.sleep(.4); print('{}')"]) {
+            polls += 1
+        }
+        precondition(observed.isEmpty && polls >= 2)
+        let progress = try JSONDecoder().decode(Model.PackProgress.self, from: Data(
+            #"{"stage":"extract","done":12,"total":40}"#.utf8
+        ))
+        precondition(progress.label.contains("12/40"))
     }
 }
 """

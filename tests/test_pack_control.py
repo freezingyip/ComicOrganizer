@@ -1,4 +1,5 @@
 import errno
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,19 @@ import comic_backend as b
 
 
 class PackControlTests(unittest.TestCase):
+    def test_pack_progress_updates_are_complete_and_throttled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'progress.json'
+            with patch.object(b, '_progress_file', path):
+                b.report_progress('extract', 1, 27)
+                b.report_progress('extract', 2, 27)
+                self.assertEqual(json.loads(path.read_text()), {'stage': 'extract', 'done': 1, 'total': 27})
+                b.report_progress('extract', 27, 27)
+                self.assertEqual(json.loads(path.read_text())['done'], 27)
+                b.report_progress('verify')
+                self.assertEqual(json.loads(path.read_text()), {'stage': 'verify', 'done': None, 'total': None})
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_source_hard_link_cannot_be_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'original.rar'

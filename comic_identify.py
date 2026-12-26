@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Identify one comic exclusively from its own copyright-page OCR.
+"""Identify a comic using its own scanned or embedded copyright pages.
 
 No filename or parent-folder text is used as title or volume evidence. An
 unclear or absent copyright page is returned as unidentified for manual review.
@@ -24,6 +24,9 @@ _DISALLOWED = re.compile(r'(?:https?://|www\.|電子書城|电子书城|版權�
 _IMPRINT = re.compile(r'^(?:青年館)$|\bComics\b.*\bSeries$', re.I)
 _PUBLICATION_DATE = re.compile(r'(?:出版日期|出版年月|發行日期|上線日期|上线日期)\s*[：:/／]?\s*\d{4}')
 _COPYRIGHT_MARKER = re.compile(r'ISBN|版權所有|版权所有|©', re.I)
+_TEXT_TITLE = re.compile(r'^\s*(?:書名|书名|作品名|中文書名|中文书名|譯名|译名)\s*[：:/／]\s*')
+_TEXT_VOLUME = re.compile(r'^\s*(?:卷號|卷号|卷數|卷数)\s*[：:/／]\s*(\d{1,4})\s*$')
+_ISBN = re.compile(r'\bISBN(?:-1[03])?\s*[：:]?\s*([\d -]{9,22}[\dX])', re.I)
 
 
 def _rows(lines):
@@ -87,25 +90,28 @@ def _title_volume(lines, *, allow_author_anchor=False):
         return '', None
     # Preserve multi-line subtitles, and strip only a single, explicit volume
     # marker from the last line. Never use the file name as evidence.
-    last = selected[-1]
-    normalized_last = unicodedata.normalize('NFKC', last)
-    volume = None
-    mid = list(re.finditer(r'[（(]\s*(\d{1,4})\s*[）)]', last))
-    if len(mid) == 1:
-        m = mid[0]
-        volume = str(int(m.group(1)))
-        last = (last[:m.start()] + ' ' + last[m.end():]).strip()
-    else:
-        end = re.search(r'(?:\b[Vv]ol(?:ume)?\.?\s*)?(\d{1,4})\s*[卷巻集冊]?\s*$', normalized_last)
-        if end:
-            volume = str(int(end.group(1)))
-            last = normalized_last[:end.start()].rstrip(' \t-–—')
-    selected[-1] = last
+    selected[-1], volume = _split_volume(selected[-1])
     title = comic_ocr.cleanup(' '.join(x for x in selected if x))
     if local and (not volume or volume == '0'):
         return '', None
     if len(title) < 2 or re.fullmatch(r'[-–—\d\s]+', title) or _DISALLOWED.search(title):
         return '', None
+    return title, volume
+
+
+def _split_volume(title):
+    normalized = unicodedata.normalize('NFKC', title)
+    volume = None
+    mid = list(re.finditer(r'[（(]\s*(\d{1,4})\s*[）)]', title))
+    if len(mid) == 1:
+        m = mid[0]
+        volume = str(int(m.group(1)))
+        title = (title[:m.start()] + ' ' + title[m.end():]).strip()
+    else:
+        end = re.search(r'(?:\b[Vv]ol(?:ume)?\.?\s*)?(\d{1,4})\s*[卷巻集冊]?\s*$', normalized)
+        if end:
+            volume = str(int(end.group(1)))
+            title = normalized[:end.start()].rstrip(' \t-–—')
     return title, volume
 
 
@@ -275,7 +281,72 @@ def _independent_credits(page):
             'evidence_page': page.get('label')}
 
 
-def _epub_text_credits(source, password):
+def _original_titles(rows):
+    originals = set()
+    for row in rows:
+        if match := _ORIGINAL.match(row):
+            title = row[match.end():].strip().rstrip('）)')
+            if title:
+                originals.add(_comparable_title(_split_volume(title)[0] or title))
+    return originals
+
+
+def _isbns(rows):
+    values = set()
+    for row in rows:
+        for match in _ISBN.finditer(unicodedata.normalize('NFKC', row)):
+            value = re.sub(r'[ -]', '', match[1]).upper()
+            if re.fullmatch(r'(?:\d{9}[\dX]|\d{13})', value):
+                values.add(value)
+    return values
+
+
+def _same_colophon(rows, fields, image, image_page, marked):
+    titles = set()
+    volumes = set()
+    for row in rows:
+        if label := _TEXT_TITLE.match(row):
+            printed = row[label.end():]
+            title, volume = _split_volume(printed)
+            if title or printed:
+                titles.add(_comparable_title(title or printed))
+            if volume:
+                volumes.add(volume)
+        if label := _TEXT_VOLUME.fullmatch(unicodedata.normalize('NFKC', row)):
+            volumes.add(str(int(label[1])))
+    image_title = _comparable_title(image.get('title', ''))
+    if image_title and titles and titles != {image_title}:
+        return False
+    if image.get('volume') and volumes and volumes != {image['volume']}:
+        return False
+    originals = _original_titles(rows)
+    isbns = _isbns(rows)
+    passes = [p for p in image_page.get('passes', []) if not p.get('error')]
+    image_originals = set()
+    image_isbns = set()
+    publishers = set()
+    for p in passes:
+        lines = p.get('lines', [])
+        printed_rows = comic_ocr._coalesce_lines(lines)
+        image_originals.update(_original_titles(printed_rows))
+        image_isbns.update(_isbns(printed_rows))
+        printed = comic_ocr._page_fields(lines)
+        if not printed['publisher_via_distribution']:
+            publishers.update(_comparable_title(name) for name in printed['publishers'])
+    if originals and image_originals and originals.isdisjoint(image_originals):
+        return False
+    if isbns and image_isbns and isbns.isdisjoint(image_isbns):
+        return False
+    text_publishers = set() if fields['publisher_via_distribution'] else {
+        _comparable_title(name) for name in fields['publishers']
+    }
+    if publishers and text_publishers and publishers.isdisjoint(text_publishers):
+        return False
+    return (marked or bool(image_title and image_title in titles)
+            or bool(originals & image_originals) or bool(isbns & image_isbns))
+
+
+def _epub_text_credits(source, password, image=None, image_page=None):
     """Read a small set of local XHTML pages without rendering or fetching resources."""
     if Path(source).suffix.lower() != '.epub':
         return {}
@@ -330,12 +401,60 @@ def _epub_text_credits(source, password):
             if not fields['authors'] or not (has_print_evidence or
                     (marked and fields['publishers'] and not fields['publisher_via_distribution'])):
                 continue
+            if image is not None and not _same_colophon(rows, fields, image, image_page or {}, marked):
+                continue
             page = {'label': Path(name).name, 'passes': [{'lines': [{'text': row} for row in rows]}]}
             meta, warnings = comic_ocr.parse_pages([page])
             publisher = meta['publisher'] if not any(w.startswith('出版社辨識結果不一致') for w in warnings) else ''
             candidates.append({'credits_verified': True, **_author_evidence(meta), 'publisher': publisher,
                                'evidence_page': page['label'], 'evidence_text': '\n'.join(rows)})
     return candidates[0] if len(candidates) == 1 else {}
+
+
+def _read_epub_credits(source, password, image=None, image_page=None):
+    try:
+        return _epub_text_credits(source, password, image, image_page)
+    except (OSError, zipfile.BadZipFile):
+        return {}
+
+
+def _merge_epub_credits(result, embedded):
+    if not embedded:
+        return
+    image_credits = result.get('authors', []) + result.get('author_candidates', [])
+    text_credits = embedded['authors'] + embedded['author_candidates']
+    roles = comic_ocr.ROLE_ORDER
+    author_roles = roles if any(c['role'] == '原作' for c in image_credits + text_credits) else ('作者', '漫畫', '角色原案')
+    settled = []
+    alternatives = []
+    for role in author_roles:
+        # Equal readings can differ in Unicode width or OCR-added spaces.
+        values = {}
+        for credit in image_credits + text_credits:
+            if credit['role'] == role:
+                values.setdefault(_comparable_title(credit['name']), credit)
+        disputed = any(c['role'] == role for c in result.get('author_candidates', []) + embedded['author_candidates'])
+        if disputed or len(values) > 1:
+            alternatives.extend(values.values())
+        else:
+            settled.extend(values.values())
+    # Do not duplicate a creator whose generic text label repeats a specific
+    # credit. Keep disputed or genuinely additional names for review.
+    specific = {_comparable_title(c['name']) for c in settled if c['role'] != '作者'}
+    settled = [c for c in settled if c['role'] != '作者' or not {
+        _comparable_title(name) for name in re.split(r'[×／/]', c['name'])
+    }.issubset(specific)]
+    publisher = result.get('publisher') or embedded['publisher']
+    if (settled == result.get('authors', []) and alternatives == result.get('author_candidates', [])
+            and publisher == result.get('publisher')):
+        return
+    result.update(authors=settled, author_candidates=alternatives, publisher=publisher,
+                  evidence_text=embedded['evidence_text'])
+    if settled or alternatives:
+        result['warnings'] = [w for w in result['warnings'] if not w.startswith('未能確認作者')]
+    if publisher:
+        result['warnings'] = [w for w in result['warnings'] if not w.startswith('未能確認出版社')]
+    result['warnings'].append('已比對 EPUB 的圖片與文字版權頁。')
 
 
 def identify(source, password=None, output=None, evidence_only=False):
@@ -374,7 +493,10 @@ def identify(source, password=None, output=None, evidence_only=False):
                 continue
             if identified['identified']:
                 comic_ocr.refine_creators(page)
-                identified = identify_colophon([page])
+                refined = identify_colophon([page])
+                if refined['identified']:
+                    identified = refined
+                _merge_epub_credits(identified, _read_epub_credits(source, password, identified, page))
                 if uncertain:
                     identified['warnings'].append('較後頁面有辨識歧義，請核對版權頁。')
                 identified['preview_pages'] = retained_pages()
@@ -401,14 +523,14 @@ def identify(source, password=None, output=None, evidence_only=False):
             page, path = credit_pages[0]
             comic_ocr.refine_creators(page)
             if credits := _independent_credits(page):
+                credits['warnings'] = []
+                _merge_epub_credits(credits, _read_epub_credits(source, password, credits, page))
+                result['warnings'].extend(credits.pop('warnings'))
                 result.update(credits)
                 result['evidence_path'] = path if output else None
                 result['warnings'].append('已讀取版權頁可確認的署名或出版社，請核對系列書名。')
         if not credit_pages:
-            try:
-                embedded = _epub_text_credits(source, password)
-            except (OSError, zipfile.BadZipFile):
-                embedded = {}
+            embedded = _read_epub_credits(source, password)
             if embedded:
                 result.update(embedded)
                 result['warnings'].append('已從 EPUB 的文字版權頁讀取署名，請核對系列書名。')
