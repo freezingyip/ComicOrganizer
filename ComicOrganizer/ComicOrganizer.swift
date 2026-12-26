@@ -328,6 +328,7 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
     }
     private let extensions = ["zip", "cbz", "epub", "pdf", "rar", "cbr"]
     @Published var selectionLabel = ""
+    @Published var isDropTargeted = false
     func chooseSources() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -339,18 +340,28 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
     }
     func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
         guard !busy, !providers.isEmpty else { return false }
-        Task {
-            var urls: [URL] = []
-            for provider in providers {
-                let url: URL? = await withCheckedContinuation { continuation in
-                    _ = provider.loadObject(ofClass: URL.self) { value, _ in
-                        continuation.resume(returning: value)
-                    }
+        busy = true
+        let pending = DispatchGroup()
+        var urls = [URL?](repeating: nil, count: providers.count)
+        for (index, provider) in providers.enumerated() {
+            pending.enter()
+            // Request every file URL while the drop callback is still active.
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                DispatchQueue.main.async {
+                    urls[index] = url?.isFileURL == true ? url : nil
+                    pending.leave()
                 }
-                guard let url, url.isFileURL else { status = "無法讀取拖入的項目，請重新選擇。"; return }
-                urls.append(url)
             }
-            scanSelection(urls)
+        }
+        pending.notify(queue: .main) {
+            self.busy = false
+            let files = urls.compactMap { $0 }
+            guard files.count == providers.count else {
+                self.status = "無法讀取拖入的項目，請重新選擇。"
+                return
+            }
+            self.scanSelection(files)
         }
         return true
     }
@@ -967,6 +978,7 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
 
 struct ContentView: View {
     @StateObject private var model = Model()
+
     var body: some View {
         VStack(alignment:.leading,spacing:10) {
             HStack {
@@ -974,8 +986,7 @@ struct ContentView: View {
                 if model.identifying { Button("停止辨識") { model.stopIdentifying() } }
                 Button("選擇檔案或資料夾") { model.chooseSources() }.disabled(model.busy)
             }.fixedSize(horizontal: false, vertical: true)
-            Text(model.selectionLabel.isEmpty ? "將漫畫檔案或資料夾拖到這裡" : "可拖入下一批檔案或資料夾　\(model.selectionLabel)").font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth:.infinity,minHeight:42,alignment:.leading).padding(.horizontal,10).background(Color.accentColor.opacity(0.08)).cornerRadius(8)
-                .onDrop(of:[UTType.fileURL],isTargeted:nil) { model.acceptDrop($0) }
+            Text(model.selectionLabel.isEmpty ? "將漫畫檔案或資料夾拖入視窗" : "可拖入下一批檔案或資料夾　\(model.selectionLabel)").font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth:.infinity,minHeight:42,alignment:.leading).padding(.horizontal,10).background(Color.accentColor.opacity(0.08)).cornerRadius(8)
             if !model.seriesOptions.isEmpty {
                 HStack {
                     Text("系列").font(.headline)
@@ -1086,7 +1097,20 @@ struct ContentView: View {
                 }
             }
             if !model.results.isEmpty { ScrollView { VStack(alignment:.leading) { ForEach(model.results,id:\.self) { Text($0).font(.caption).textSelection(.enabled) } }.frame(maxWidth:.infinity,alignment:.leading) }.frame(height:90) }
-        }.padding(16).frame(minWidth:930,minHeight:620)
+        }
+        .padding(16)
+        .frame(minWidth: 930, maxWidth: .infinity, minHeight: 620, maxHeight: .infinity, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .onDrop(of: model.busy ? [] : [UTType.fileURL], isTargeted: $model.isDropTargeted) { model.acceptDrop($0) }
+        .overlay {
+            if model.isDropTargeted && !model.busy {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                    .padding(3)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 }
 @main struct ComicOrganizerApp: App {
