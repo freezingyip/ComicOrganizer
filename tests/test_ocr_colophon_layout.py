@@ -36,6 +36,28 @@ class ColophonLayoutTests(unittest.TestCase):
         metadata, _ = parse([rect('■發行人', .2, .7, .08, .025), rect('范萬楠', .32, .7, .08, .025)])
         self.assertEqual(metadata['publisher'], '')
 
+    def test_split_original_creator_and_manga_labels(self):
+        lines = [
+            rect('原', .24, .6235, .019, .013),
+            rect('作：まさキチ', .284, .6235, .119, .013),
+            rect('漫', .24, .6076, .031, .0145),
+            rect('畫：飯島しんごう', .28, .6074, .158, .0147),
+            rect('譯者：彼明', .24, .5916, .13, .0145),
+        ]
+        metadata, _ = parse(lines)
+        self.assertEqual(metadata['authors'], [
+            {'role': '原作', 'name': 'まさキチ'},
+            {'role': '漫畫', 'name': '飯島しんごう'},
+        ])
+
+    def test_combined_credits_with_spaced_role_labels(self):
+        metadata, _ = parse([{'text': '作者：原 作：Jane Doe／漫 畫：飯島しんごう／角 色 原 案：Éva Roy'}])
+        self.assertEqual(metadata['authors'], [
+            {'role': '原作', 'name': 'Jane Doe'},
+            {'role': '漫畫', 'name': '飯島しんごう'},
+            {'role': '角色原案', 'name': 'Éva Roy'},
+        ])
+
     def test_adjacent_rows_are_not_paired(self):
         metadata, _ = parse([rect('■發行所', .2, .7, .08, .025), rect('東立出版社有限公司', .32, .67, .2, .025)])
         self.assertEqual(metadata['publisher'], '')

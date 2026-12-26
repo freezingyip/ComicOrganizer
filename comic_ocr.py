@@ -22,11 +22,14 @@ import unicodedata
 ROOT = Path(__file__).resolve().parent
 ORIGINAL_LABEL = re.compile(r"^\s*[(（]?\s*(?:原名|原著名|原書名|原书名)\s*[：:]")
 ROLE_ORDER = ("原作", "漫畫", "角色原案", "作者")
-ROLE_PATTERN = re.compile(r"^[\s■□●▪◆◇・]*((?:角色原案|角色設計|原作|漫畫|漫画|作畫|作画|作\s*者|著\s*者))(?:(?:\s*[：:/／]\s*)|\s+)(.+?)\s*$")
+# Vision may split widely spaced role characters into separate boxes.
+# Accept the spaces inserted when the boxes are joined on the same row.
+ROLE_LABELS = r"角\s*色\s*(?:原\s*案|設\s*計)|原\s*作|漫\s*[畫画]|作\s*[畫画]|[作著]\s*者"
+ROLE_PATTERN = re.compile(rf"^[\s■□●▪◆◇・]*({ROLE_LABELS})(?:\s*[：:/／]\s*|\s+)(.+?)\s*$")
 # A colophon may combine credits on one line, such as
 # 「作者：原作：鳥山 明／漫畫：とよたろう」. Split only on a slash
 # followed by a recognized role label, not slashes within imprint names.
-NESTED_ROLE_SPLIT = re.compile(r"\s*[/／]\s*(?=(?:角色原案|角色設計|原作|漫畫|漫画|作畫|作画|作\s*者|著\s*者)\s*[：:])")
+NESTED_ROLE_SPLIT = re.compile(rf"\s*[/／]\s*(?=(?:{ROLE_LABELS})\s*[：:])")
 PUBLISHER_PATTERN = re.compile(r"^[\s■□●▪◆◇・]*((?:發\s*行\s*所|发\s*行\s*所|出版\s*發行|出版\s*发行|出版者|出版\s*社))(?:(?:\s*[：:]\s*)|\s+)(.+?)\s*$|^[\s■□●▪◆◇・]*(出版|發行|发行)\s*[：:]\s*(.+?)\s*$")
 PUBLISHERS = (("台灣角川", ("台灣角川", "台湾角川", "角川")), ("東立", ("東立", "东立")),
               ("長鴻", ("長鴻", "长鸿")), ("青文", ("青文",)),
