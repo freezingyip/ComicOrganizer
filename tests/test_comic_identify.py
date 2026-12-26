@@ -77,6 +77,47 @@ class ColophonIdentificationTests(unittest.TestCase):
         r = ci.identify_colophon([p])
         self.assertEqual((r['title'], r['volume']), ('黑執事', '33'))
 
+    def test_imprint_and_slash_delimited_colophon(self):
+        rows = [line(text, y) for text, y in [
+            ('青年館', .70), ('GANTZ:E殺戮都市⑤', .65), ('（原名：GANTZ:E）', .61),
+            ('原作／奧浩哉', .55), ('作畫／花月仁', .51),
+            ('出版／城邦文化事業股份有限公司 尖端出版', .47),
+            ('發行／其他公司', .43), ('出版日期／2026年6月', .35), ('版權所有', .25),
+        ]]
+        p = {'path': 'page.jpg', 'passes': [{'lines': rows}]}
+        result = ci.identify_colophon([p])
+        self.assertTrue(result['identified'], result)
+        self.assertEqual((result['title'], result['volume'], result['publisher']), ('GANTZ:E殺戮都市', '5', '尖端'))
+        self.assertEqual([a['name'] for a in result['authors']], ['奧浩哉', '花月仁'])
+
+    def test_only_one_credible_page_can_supply_credits_without_a_title(self):
+        sample = page(['http://example.com'])
+        for p in sample['passes']:
+            p['lines'] = p['lines'] + [line('出版日期／2026年6月', .16)]
+        paths = ['/tmp/colophon.jpg', '/tmp/other.jpg']
+        previews = {'pages': [{'path': p, 'label': Path(p).name} for p in paths]}
+        with patch.object(ci.comic_backend, 'preview', return_value=previews), \
+             patch.object(ci.comic_ocr, 'recognize', side_effect=[
+                 {'pages': [{'passes': []}]}, {'pages': [sample]},
+             ]):
+            result = ci.identify('/tmp/comic', output='/tmp')
+        self.assertFalse(result['identified'])
+        self.assertEqual((result['title'], result['volume']), ('', None))
+        self.assertTrue(result['credits_verified'])
+        self.assertEqual(result['evidence_path'], paths[0])
+        self.assertEqual(result['publisher'], '東立')
+        self.assertEqual([a['name'] for a in result['authors']], ['金城宗幸', 'ノ村優介'])
+        self.assertTrue(result['fallback_eligible'])
+
+        with patch.object(ci.comic_backend, 'preview', return_value=previews), \
+             patch.object(ci.comic_ocr, 'recognize', return_value={'pages': [sample]}):
+            self.assertFalse(ci.identify('/tmp/comic').get('credits_verified', False))
+
+    def test_partial_credits_require_publication_evidence_in_the_same_pass(self):
+        p = page(['http://example.com'])
+        p['passes'][1]['lines'] = [line('出版日期／2026年6月', .16), line('版權所有', .11)]
+        self.assertEqual(ci._independent_credits(p), {})
+
     def test_conflicting_shared_original_subtitle_is_unidentified(self):
         p = page(['BLUE LOCK 藍色監獄', '-EPISODE 止-4'], volume_label='原名：ブルーロック -EPISODE 凪-4')
         r = ci.identify_colophon([p])

@@ -99,4 +99,73 @@ class FilenameFallbackTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertIn('PASS',result.stdout)
 
+    def test_independent_colophon_credits_survive_unconfirmed_title_and_retry(self):
+        with tempfile.TemporaryDirectory(prefix='comic-credits-without-title-') as tmp:
+            d = Path(tmp)
+            names = ['[作品甲][檔名作者][東立]Vol.01.zip', '未確認來源.zip']
+            rows = [dict(name=name, path=str(d / name), volume=i, series='作品甲' if i == 1 else '',
+                         kind='zip', page_count=4, error=None, encrypted=i == 2)
+                    for i, name in enumerate(names, 1)]
+            payload = json.dumps({'ok': True, 'sources': rows}, ensure_ascii=False)
+            (d / 'comic_backend.py').write_text(f'print({payload!r})\n')
+            (d / 'comic_identify.py').write_text(textwrap.dedent('''\
+                import json, pathlib, sys
+                name = pathlib.Path(sys.argv[1]).name
+                new = '未確認' in name
+                print(json.dumps({
+                    'ok': True, 'identified': False, 'confidence': 'uncertain',
+                    'title': '', 'volume': None, 'credits_verified': True,
+                    'authors': [{'role': '原作', 'name': '獨立署名' if new else '版權頁作者'}],
+                    'publisher': '尖端', 'fallback_eligible': True,
+                    'pages_checked': 4, 'pages_available': 4,
+                    'warnings': ['系列尚待確認'],
+                    'evidence_path': '/tmp/colophon.png',
+                    'preview_pages': [{'path': '/tmp/sample.png', 'label': 'preview'},
+                                      {'path': '/tmp/colophon.png', 'label': 'copyright'},
+                                      {'path': '/tmp/end.png', 'label': 'last'}],
+                }))
+            '''))
+            source = (ROOT / 'ComicOrganizer/ComicOrganizer.swift').read_text().replace(
+                '@main struct ComicOrganizerApp:', 'struct ComicOrganizerApp:')
+            source += textwrap.dedent('''
+                @main struct CreditsWithoutTitle {
+                    @MainActor static func idle(_ model: Model) async {
+                        for _ in 0..<400 {
+                            if !model.busy { return }
+                            try? await Task.sleep(nanoseconds: 50_000_000)
+                        }
+                        preconditionFailure("Timed out")
+                    }
+                    @MainActor static func main() async {
+                        let m = Model(); m.scan(CommandLine.arguments[1]); await idle(m)
+                        precondition(m.seriesOptions.count == 2)
+                        precondition(m.seriesOptions.contains { $0.title == "作品甲" && $0.inferred && !$0.confident })
+                        precondition(m.title == "作品甲" && m.authors == "版權頁作者" && m.publisher == "尖端")
+                        precondition(m.previewPaths[m.previewIndex] == "/tmp/colophon.png")
+                        precondition(m.sources[0].identifiedTitle.isEmpty && m.sources[0].volume == "1")
+                        m.authors = "我的作者"; m.authorsEdited = true
+                        m.publisher = "我的出版社"; m.publisherEdited = true
+                        m.recognize(m.sources[0]); await idle(m)
+                        precondition(m.authors == "我的作者" && m.publisher == "我的出版社")
+                        let unknown = m.seriesOptions.first { !$0.inferred && !$0.confident }!
+                        m.switchSeries(unknown.id, autoRecognize: false)
+                        m.sources[0].password = "password"
+                        m.recognize(m.sources[0]); await idle(m)
+                        precondition(m.selectedSeries == unknown.id)
+                        precondition(m.title.isEmpty && m.sources[0].volume.isEmpty)
+                        precondition(m.authors == "獨立署名" && m.publisher == "尖端")
+                        precondition(m.previewPaths[m.previewIndex] == "/tmp/colophon.png")
+                        print("PASS")
+                    }
+                }
+            ''')
+            (d / 'test.swift').write_text(source)
+            compiled = subprocess.run(
+                ['swiftc', '-module-cache-path', '/tmp/comic-swift-cache', '-parse-as-library', str(d / 'test.swift'), '-o', str(d / 'test')],
+                capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            result = subprocess.run([str(d / 'test'), str(d)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('PASS', result.stdout)
+
 if __name__ == '__main__': unittest.main()

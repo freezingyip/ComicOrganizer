@@ -34,7 +34,11 @@ COMBINED_ORIGINAL_LABEL = re.compile(
 # 「作者：原作：鳥山 明／漫畫：とよたろう」. Split only on a slash
 # followed by a recognized role label, not slashes within imprint names.
 NESTED_ROLE_SPLIT = re.compile(rf"\s*[/／]\s*(?=(?:{ROLE_LABELS})\s*[：:])")
-PUBLISHER_PATTERN = re.compile(r"^[\s■□●▪◆◇・]*((?:發\s*行\s*所|发\s*行\s*所|出版\s*發行|出版\s*发行|出版者|出版\s*社))(?:(?:\s*[：:]\s*)|\s+)(.+?)\s*$|^[\s■□●▪◆◇・]*(出版|發行|发行)\s*[：:]\s*(.+?)\s*$")
+PUBLISHER_LABELS = r"發\s*行\s*所|发\s*行\s*所|出版\s*發行|出版\s*发行|出版者|出版\s*社"
+PUBLISHER_PATTERN = re.compile(rf"^{ROLE_PREFIX}(?:(?:{PUBLISHER_LABELS})(?:\s*[：:/／]\s*|\s+)|出版\s*[：:/／]\s*)(\S.*?)\s*$")
+# Keep the legacy 發行： spelling as a fallback. This line can describe a
+# distributor, so it must not override an explicitly labeled publisher.
+DISTRIBUTOR_PATTERN = re.compile(rf"^{ROLE_PREFIX}(?:發行|发行)\s*[：:]\s*(\S.*?)\s*$")
 PUBLISHERS = (("台灣角川", ("台灣角川", "台湾角川", "角川")), ("東立", ("東立", "东立")),
               ("長鴻", ("長鴻", "长鸿")), ("青文", ("青文",)),
               ("尖端", ("尖端",)), ("知翎文化", ("知翎",)),
@@ -73,6 +77,8 @@ def cleanup(s: str) -> str:
 
 
 def publisher_name(s: str) -> str:
+    if re.match(r"^(?:(?:西元|民國)\s*)?[0-9０-９]{2,4}\s*[年./／-]", s):
+        return ""
     for short, terms in PUBLISHERS:
         if any(term in s for term in terms):
             return short
@@ -154,15 +160,17 @@ def _page_fields(lines: list[dict]) -> dict:
     texts = _coalesce_lines(lines)
     authors = {}
     publishers = []
+    distributors = []
     title = ""
     for i, text in enumerate(texts):
         for role, name in _creator_entries(text):
             authors.setdefault(role, name)
-        match = PUBLISHER_PATTERN.match(text)
-        if match:
-            val = publisher_name(cleanup(match[2] or match[4]))
+        published = PUBLISHER_PATTERN.match(text)
+        distributed = DISTRIBUTOR_PATTERN.match(text)
+        if published or distributed:
+            val = publisher_name(cleanup((published or distributed)[1]))
             if val:
-                publishers.append(val)
+                (publishers if published else distributors).append(val)
         # Usually a printed book title appears immediately above 原名/原著名.
         if not title and ORIGINAL_LABEL.match(text) and i:
             candidate = texts[i-1]
@@ -175,7 +183,7 @@ def _page_fields(lines: list[dict]) -> dict:
     labels = {"出版發行", "出版发行", "發行所", "发行所", "出版社", "出版者"}
     rectangles = [item for item in lines if all(isinstance(item.get(k), (int, float)) for k in ("x", "y", "width", "height"))]
     for label in rectangles:
-        raw = re.sub(r"[\s■□●▪◆◇・：:]", "", label.get("text", ""))
+        raw = re.sub(r"[\s■□●▪◆◇・：:/／]", "", label.get("text", ""))
         if raw not in labels:
             continue
         candidates = []
@@ -202,7 +210,8 @@ def _page_fields(lines: list[dict]) -> dict:
         for publisher, markers in PUBLISHER_BRANDS:
             if any(marker.casefold() in text.casefold() for marker in markers for text in texts):
                 branded_publishers.append(publisher)
-    return {"title": title, "authors": authors, "publishers": publishers,
+    return {"title": title, "authors": authors, "publishers": publishers or distributors,
+            "publisher_via_distribution": bool(distributors) and not publishers,
             "branded_publishers": branded_publishers}
 
 
@@ -263,9 +272,10 @@ def parse_pages(pages: list[dict]) -> tuple[dict, list[str]]:
             warnings.append(f"{label}辨識結果不一致：{' / '.join([chosen] + other)}，請確認。")
         return chosen
     metadata["title"] = select([(c["title"], c["priority"]) for c in candidates], "書名")
-    explicit_publishers = [(p, c["priority"]) for c in candidates for p in c["publishers"]]
+    explicit_publishers = [(p, c["priority"]) for c in candidates if not c["publisher_via_distribution"] for p in c["publishers"]]
+    distribution_publishers = [(p, c["priority"]) for c in candidates if c["publisher_via_distribution"] for p in c["publishers"]]
     branded_publishers = [(p, c["priority"]) for c in candidates for p in c["branded_publishers"]]
-    metadata["publisher"] = select(explicit_publishers, "出版社")
+    metadata["publisher"] = select(explicit_publishers or distribution_publishers, "出版社")
     if not metadata["publisher"] and branded_publishers:
         metadata["publisher"] = select(branded_publishers, "出版社")
         warnings.append("出版社根據版權頁上的電子書品牌推測，請確認。")

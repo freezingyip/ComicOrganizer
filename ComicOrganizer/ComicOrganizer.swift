@@ -22,6 +22,7 @@ struct Source: Identifiable {
     var identifiedPublisher = ""
     var identificationWarnings: [String] = []
     var identifiedPreviewPaths: [String] = []
+    var colophonPreviewPath: String?
     var identificationAttempted = false
     var manuallyGrouped = false
     var fallbackAuthors = ""
@@ -206,9 +207,11 @@ struct AuthorCandidate: Identifiable {
 }
 
 func authorCandidates(_ group: [Source]) -> [AuthorCandidate] {
-    let hasColophonAuthors = group.contains { !authorKey($0.identifiedAuthors).isEmpty }
-    let readings = group.compactMap { source -> (name: String, source: String)? in
-        let name = hasColophonAuthors ? source.identifiedAuthors : source.fallbackAuthors
+    let titled = group.filter { !$0.identifiedTitle.isEmpty && !authorKey($0.identifiedAuthors).isEmpty }
+    let credited = group.filter { !authorKey($0.identifiedAuthors).isEmpty }
+    let sources = !titled.isEmpty ? titled : (!credited.isEmpty ? credited : group)
+    let readings = sources.compactMap { source -> (name: String, source: String)? in
+        let name = credited.isEmpty ? source.fallbackAuthors : source.identifiedAuthors
         guard !authorKey(name).isEmpty else { return nil }
         let unit = source.numberKind == "chapter" ? "話" : "卷"
         let label = source.volume.isEmpty ? source.name : "第 \(source.volume) \(unit)"
@@ -231,6 +234,13 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
         return (match, "各卷作者辨識為「"+detail+"」，已採用與系列檔名一致的「"+match+"」，請核對。")
     }
     return ("", "各卷作者辨識結果不一致。請核對版權頁後選擇候選作者或自行輸入。")
+}
+
+func seriesPublishers(_ group: [Source]) -> Set<String> {
+    let titled = group.filter { !$0.identifiedTitle.isEmpty }.map(\.identifiedPublisher).filter { !$0.isEmpty }
+    if !titled.isEmpty { return Set(titled) }
+    let credited = group.map(\.identifiedPublisher).filter { !$0.isEmpty }
+    return Set(credited.isEmpty ? group.map(\.fallbackPublisher).filter { !$0.isEmpty } : credited)
 }
 
 @MainActor final class Model: ObservableObject {
@@ -578,13 +588,18 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                             let previewDir = previewRoot.appendingPathComponent(String(index)).path
                             let result = try Self.runIdentify(py, [identify, source.path, "--output", previewDir, "--evidence-only"], control: control)
                             source.identifiedPreviewPaths = (result["preview_pages"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+                            source.colophonPreviewPath = result["evidence_path"] as? String
                             let recognized = (result["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            if (result["identified"] as? Bool ?? false),
-                               (result["confidence"] as? String ?? "") == "high", !recognized.isEmpty {
-                                verifiedTitle = recognized
-                                source.identifiedTitle = recognized
+                            let verified = (result["identified"] as? Bool ?? false)
+                                && (result["confidence"] as? String ?? "") == "high" && !recognized.isEmpty
+                            let creditsVerified = result["credits_verified"] as? Bool ?? false
+                            if verified || creditsVerified {
                                 source.identifiedAuthors = (result["authors"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: "×")
                                 source.identifiedPublisher = result["publisher"] as? String ?? ""
+                            }
+                            if verified {
+                                verifiedTitle = recognized
+                                source.identifiedTitle = recognized
                                 // Chapter numbers come from their explicit chapter evidence.
                                 // For books, prefer the volume printed on this copyright page.
                                 source.identificationWarnings = result["warnings"] as? [String] ?? []
@@ -605,7 +620,7 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                                         fallbackTitle = proposed
                                         source.fallbackAuthors = source.suggestedAuthors
                                         source.fallbackPublisher = source.suggestedPublisher
-                                        source.identificationWarnings.append("版權頁未能確認；系列及編號使用檔名或資料夾推測，請核對。")
+                                        source.identificationWarnings.append("系列及編號使用檔名或資料夾推測，請核對。")
                                     } else {
                                         source.identificationWarnings.append("沒有足夠的版權頁或檔名資料確認系列，請手動核對。")
                                     }
@@ -661,8 +676,12 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                         state.sources = group
                         state.numberKind = group.first?.numberKind ?? "volume"
                         state.title = option.title ?? ""
-                        if let previewSource = group.first(where: { !$0.identifiedPreviewPaths.isEmpty }) {
+                        if let previewSource = group.first(where: { $0.colophonPreviewPath != nil })
+                            ?? group.first(where: { !$0.identifiedPreviewPaths.isEmpty }) {
                             state.previewPaths = previewSource.identifiedPreviewPaths
+                            if let path = previewSource.colophonPreviewPath {
+                                state.previewIndex = state.previewPaths.firstIndex(of: path) ?? 0
+                            }
                             state.selectedSource = previewSource.id
                         }
                         state.recognitionAttempted = group.contains(where: { $0.identificationAttempted })
@@ -670,7 +689,7 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                         let confirmedPublishers = group.map(\.identifiedPublisher).filter { !$0.isEmpty }
                         let authorResult = seriesAuthors(group)
                         state.authors = authorResult.value
-                        let publisherValues = Set(confirmedPublishers.isEmpty ? group.map(\.fallbackPublisher).filter { !$0.isEmpty } : confirmedPublishers)
+                        let publisherValues = seriesPublishers(group)
                         if publisherValues.count == 1 { state.publisher = publisherValues.first! }
                         else if publisherValues.count > 1 { state.filenameWarnings.append("此系列版權頁的出版社辨識結果不一致，請核對。") }
                         if !confirmedAuthors.isEmpty && group.contains(where: { !$0.fallbackAuthors.isEmpty && !confirmedAuthors.map(authorKey).contains(authorKey($0.fallbackAuthors)) }) {
@@ -719,57 +738,98 @@ func seriesAuthors(_ group: [Source]) -> (value: String, warning: String?) {
                 guard !paths.isEmpty else { throw NSError(domain:"ComicOrganizer",code:3,userInfo:[NSLocalizedDescriptionKey:"沒有可供辨識的頁面"]) }
                 let recognized = (result["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let identified = (result["identified"] as? Bool ?? false) && (result["confidence"] as? String ?? "") == "high" && !recognized.isEmpty
+                let creditsVerified = result["credits_verified"] as? Bool ?? false
                 let auth = (result["authors"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: "×")
                 let publisher = result["publisher"] as? String ?? ""
                 let volume = result["volume"] as? String ?? ""
                 let evidence = result["evidence_page"] as? String ?? ""
-                let pageIndex = pages.firstIndex { ($0["label"] as? String ?? "") == evidence } ?? paths.count - 1
+                let evidencePath = result["evidence_path"] as? String
+                let matchingPath = evidencePath.flatMap { paths.firstIndex(of: $0) }
+                let matchingLabel = pages.first { ($0["label"] as? String ?? "") == evidence }?["path"] as? String
+                let pageIndex = matchingPath ?? matchingLabel.flatMap { paths.firstIndex(of: $0) } ?? paths.count - 1
                 let warnings = result["warnings"] as? [String] ?? []
                 DispatchQueue.main.async {
                     self.previewPaths = paths; self.previewIndex = pageIndex
                     self.preview = NSImage(contentsOfFile: paths[pageIndex])
                     self.busy = false
                     guard let index = self.sources.firstIndex(where: { $0.id == source.id }) else { return }
+                    var updated = self.sources[index]
+                    if identified || creditsVerified {
+                        updated.identifiedPreviewPaths = paths
+                        updated.colophonPreviewPath = evidencePath
+                    }
                     guard identified else {
                         let checked = result["pages_checked"] as? Int ?? 0
                         let available = result["pages_available"] as? Int ?? 0
-                        var updated = self.sources[index]
-                        if checked > 0 && available > 0 && checked >= available && (result["fallback_eligible"] as? Bool ?? false) && !updated.suggestedSeries.isEmpty {
+                        if creditsVerified {
+                            if !auth.isEmpty && (updated.identifiedTitle.isEmpty || updated.identifiedAuthors.isEmpty) {
+                                updated.identifiedAuthors = auth
+                            }
+                            if !publisher.isEmpty && (updated.identifiedTitle.isEmpty || updated.identifiedPublisher.isEmpty) {
+                                updated.identifiedPublisher = publisher
+                            }
+                        }
+                        updated.identificationWarnings = warnings
+                        let canUseFilename = updated.identifiedTitle.isEmpty && checked > 0 && available > 0
+                            && checked >= available && (result["fallback_eligible"] as? Bool ?? false)
+                            && !updated.suggestedSeries.isEmpty
+                        if canUseFilename {
                             updated.fallbackAuthors = updated.suggestedAuthors
                             updated.fallbackPublisher = updated.suggestedPublisher
                             if updated.volume.isEmpty { updated.volume = updated.suggestedVolume }
-                            updated.identificationWarnings = warnings + ["版權頁未能確認；系列及編號使用檔名或資料夾推測，請核對。"]
+                            updated.identificationWarnings.append("系列及編號使用檔名或資料夾推測，請核對。")
                             self.sources[index] = updated
                             let desired = "series:" + copyrightSeriesKey(updated.suggestedSeries) + ":" + updated.numberKind
                             if !updated.manuallyGrouped && desired != self.selectedSeries {
                                 if !self.seriesOptions.contains(where: { $0.id == desired }) {
                                     self.seriesOptions.append(SeriesOption(id: desired, label: "推測：" + updated.suggestedSeries, confident: false, inferred: true, title: updated.suggestedSeries))
                                     var newState = SeriesState(); newState.title = updated.suggestedSeries
-                                    newState.authors = updated.fallbackAuthors; newState.publisher = updated.fallbackPublisher
+                                    newState.publisher = seriesPublishers([updated]).first ?? ""
                                     newState.numberKind = updated.numberKind; newState.previewPaths = paths
                                     newState.previewIndex = pageIndex; newState.recognitionAttempted = true
                                     newState.filenameWarnings = updated.identificationWarnings
                                     newState.metadataWarnings = newState.filenameWarnings
                                     self.seriesStates[desired] = newState
                                 }
+                                if var target = self.seriesStates[desired] {
+                                    target.previewPaths = paths; target.previewIndex = pageIndex
+                                    target.selectedSource = updated.id; target.recognitionAttempted = true
+                                    let publishers = seriesPublishers(target.sources + [updated])
+                                    if !target.publisherEdited { target.publisher = publishers.count == 1 ? publishers.first! : "" }
+                                    self.seriesStates[desired] = target
+                                }
                                 self.moveSource(updated, to: desired, manual: false)
+                                self.metadataWarnings = self.filenameWarnings + updated.identificationWarnings
+                                self.status = "系列依檔名或資料夾推測，請核對。"
+                                return
                             } else if !updated.manuallyGrouped {
                                 if !self.titleEdited && self.title == initialTitle { self.title = updated.suggestedSeries }
-                                if !self.authorsEdited && self.authors == initialAuthors {
-                                    self.authors = seriesAuthors(self.sources).value
-                                }
-                                if !self.publisherEdited && self.publisher == initialPublisher && self.publisher.isEmpty { self.publisher = updated.fallbackPublisher }
                             }
-                            self.metadataWarnings = self.filenameWarnings + updated.identificationWarnings
-                            self.status = "版權頁未能確認，已使用檔名或資料夾推測；請核對。"
                         } else {
-                            self.metadataWarnings = self.filenameWarnings + warnings + ["無法由版權頁確認系列，請手動核對及分組。"]
-                            self.status = "未能確認版權頁，請核對來源。"
+                            updated.identificationWarnings.append("此次未能由版權頁確認系列，請核對書名及編號。")
+                            self.sources[index] = updated
                         }
+                        if creditsVerified || (canUseFilename && !updated.manuallyGrouped) {
+                            if !self.authorsEdited && self.authors == initialAuthors {
+                                self.authors = seriesAuthors(self.sources).value
+                            }
+                            if !self.publisherEdited && self.publisher == initialPublisher && (creditsVerified || self.publisher.isEmpty) {
+                                let publishers = seriesPublishers(self.sources)
+                                if !publishers.isEmpty { self.publisher = publishers.count == 1 ? publishers.first! : "" }
+                                if publishers.count > 1 {
+                                    updated.identificationWarnings.append("此系列版權頁的出版社辨識結果不一致，請核對。")
+                                }
+                            }
+                        }
+                        self.metadataWarnings = self.filenameWarnings + updated.identificationWarnings
+                        self.status = canUseFilename ? "系列依檔名或資料夾推測，請核對。" : "請核對系列書名及編號。"
                         return
                     }
-                    var updated = self.sources[index]
-                    updated.identifiedTitle = recognized; updated.identifiedAuthors = auth; updated.identifiedPublisher = publisher
+                    let changedTitle = !updated.identifiedTitle.isEmpty &&
+                        copyrightSeriesKey(updated.identifiedTitle) != copyrightSeriesKey(recognized)
+                    updated.identifiedTitle = recognized
+                    if changedTitle || !auth.isEmpty { updated.identifiedAuthors = auth }
+                    if changedTitle || !publisher.isEmpty { updated.identifiedPublisher = publisher }
                     if updated.numberKind != "chapter" && !volume.isEmpty { updated.volume = volume }
                     updated.identificationWarnings = warnings
                     self.sources[index] = updated

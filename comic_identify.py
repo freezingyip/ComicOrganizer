@@ -20,6 +20,9 @@ import comic_ocr
 
 _ORIGINAL = comic_ocr.ORIGINAL_LABEL
 _DISALLOWED = re.compile(r'(?:https?://|www\.|電子書城|电子书城|版權所有|版权所有|出版日期|出版發行|發行所|出版社|ISBN|©|^譯者|^译者|^原作|^漫畫|^漫画|^作者|^角色原案)', re.I)
+_IMPRINT = re.compile(r'^(?:青年館)$|\bComics\b.*\bSeries$', re.I)
+_PUBLICATION_DATE = re.compile(r'(?:出版日期|出版年月|發行日期|上線日期|上线日期)\s*[：:/／]?\s*\d{4}')
+_COPYRIGHT_MARKER = re.compile(r'ISBN|版權所有|版权所有|©', re.I)
 
 
 def _rows(lines):
@@ -73,7 +76,7 @@ def _title_volume(lines, *, allow_author_anchor=False):
         dy = row['y'] - below['y']
         if dy <= 0 or dy > 2.4 * max(row['height'], below['height']) or abs(row['x'] - anchor['x']) > .16:
             break
-        if re.search(r'\bComics\b.*\bSeries$', t, re.I):
+        if _IMPRINT.search(t):
             break
         if _DISALLOWED.search(t) or re.fullmatch(r'[A-Z]{1,5}\d+[A-Z\d -]*', t, re.I) or re.fullmatch(r'\d{4}年.*', t):
             break
@@ -185,9 +188,8 @@ def identify_colophon(pages):
             all_text = ' '.join(str(line.get('text', '')) for line in lines)
             # Digital editions can omit the publisher line. Confirm the page
             # independently of the brand used to suggest the publisher.
-            dated_credits = bool(fields['authors']
-                                 and re.search(r'(?:出版日期|出版年月|發行日期|上線日期|上线日期)\s*[：:]?\s*\d{4}', all_text)
-                                 and re.search(r'ISBN|版權所有|版权所有|©', all_text, re.I))
+            dated_credits = bool(fields['authors'] and _PUBLICATION_DATE.search(all_text)
+                                 and _COPYRIGHT_MARKER.search(all_text))
             local_credits = bool(dated_credits and fields['publishers'])
             title, volume = _title_volume(lines, allow_author_anchor=local_credits)
             if not title and (fields['publishers'] or dated_credits) and len(fields['authors']) >= 2:
@@ -234,6 +236,42 @@ def identify_colophon(pages):
             'warnings': warnings}
 
 
+def _credit_passes(page):
+    """Require strong layout-independent evidence before retaining partial metadata."""
+    passes = []
+    for p in page.get('passes', []):
+        if p.get('error'):
+            continue
+        lines = p.get('lines', [])
+        fields = comic_ocr._page_fields(lines)
+        texts = comic_ocr._coalesce_lines(lines)
+        copyright_line = any(_COPYRIGHT_MARKER.search(text) for text in texts)
+        original_name = any(_ORIGINAL.match(text) for text in texts)
+        publication_date = any(_PUBLICATION_DATE.search(text) for text in texts)
+        explicit_publisher = fields['publishers'] and not fields['publisher_via_distribution']
+        if explicit_publisher and copyright_line and publication_date and (fields['authors'] or original_name):
+            passes.append(p)
+    return passes
+
+
+def _independent_credits(page):
+    passes = _credit_passes(page)
+    if not passes:
+        return {}
+    meta, warnings = comic_ocr.parse_pages([{**page, 'passes': passes}])
+    # Preserve a field only when the eligible passes agree on it.
+    publisher = meta['publisher'] if not any(w.startswith('出版社辨識結果不一致') for w in warnings) else ''
+    authors = meta['authors'] if not any(
+        w.startswith(role + '辨識結果不一致') for role in comic_ocr.ROLE_ORDER for w in warnings
+    ) else []
+    if not authors and not publisher:
+        return {}
+    if not any(a['role'] == '原作' for a in authors):
+        authors = sorted(authors, key=lambda a: a['role'] != '作者')
+    return {'credits_verified': True, 'authors': authors, 'publisher': publisher,
+            'evidence_page': page.get('label')}
+
+
 def identify(source, password=None, output=None, evidence_only=False):
     # The caller can retain previews in its own per-source temp directory for
     # the GUI. Without --output, clean up temporary images automatically.
@@ -257,6 +295,7 @@ def identify(source, password=None, output=None, evidence_only=False):
             return [p for p in preview_pages if p['path'] in keep_paths]
         errors = []
         uncertain = []
+        credit_pages = []
         for candidate in reversed(preview_pages):
             checked.append(candidate)
             try:
@@ -279,6 +318,8 @@ def identify(source, password=None, output=None, evidence_only=False):
                 return identified
             if identified['confidence'] == 'uncertain':
                 uncertain.extend(identified.get('warnings', []))
+            if _credit_passes(page):
+                credit_pages.append((page, candidate['path']))
             errors.extend(str(p.get('error')) for p in page.get('passes', []) if p.get('error'))
         result = {'identified': False, 'confidence': 'uncertain' if uncertain else 'none', 'title': '', 'volume': None,
                   'authors': [], 'publisher': '', 'evidence_page': None,
@@ -289,6 +330,13 @@ def identify(source, password=None, output=None, evidence_only=False):
             result['warnings'].append('本機文字辨識錯誤：' + ' / '.join(dict.fromkeys(errors[:2])))
         result['preview_pages'] = retained_pages()
         result['evidence_path'] = None
+        if len(credit_pages) == 1:
+            page, path = credit_pages[0]
+            comic_ocr.refine_creators(page)
+            if credits := _independent_credits(page):
+                result.update(credits)
+                result['evidence_path'] = path if output else None
+                result['warnings'].append('已讀取版權頁可確認的署名或出版社，請核對系列書名。')
         result['pages_checked'] = len(checked)
         result['pages_available'] = len(preview_pages)
         # A failed OCR pass is not evidence that the page lacks a colophon.
