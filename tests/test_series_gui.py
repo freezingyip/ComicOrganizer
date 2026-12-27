@@ -33,7 +33,7 @@ class SeriesGuiTests(unittest.TestCase):
                 second='第二套' in name
                 title='第二套' if second else '第一套'
                 author='作者乙' if second else '作者甲'
-                number='37' if name == 'B' else ('2' if 'Vol.02' in name else '1')
+                number='37' if name == 'B' else ('02' if 'Vol.02.rar' in name else ('2' if 'Vol.02' in name else '1'))
                 print(json.dumps({'ok':True,'identified':True,'confidence':'high','title':title,
                     'volume':number,'authors':[{'role':'作者','name':author}],
                     'publisher':'尖端' if second else '東立','evidence_page':'版權頁','warnings':[]},ensure_ascii=False))
@@ -48,7 +48,7 @@ class SeriesGuiTests(unittest.TestCase):
                 precondition(m.title == "第一套" && m.sources.count == 4)
                 precondition(m.sources.first(where: { $0.name == "B" })!.volume == "37")
                 precondition(m.sources.first(where: { $0.volume == "1" })!.chosen)
-                precondition(m.sources.filter { $0.volume == "2" }.allSatisfy { !$0.chosen })
+                precondition(m.sources.filter { Int($0.volume) == 2 }.allSatisfy { !$0.chosen })
                 let first=m.selectedSeries; m.authors="我修改的作者"; m.authorsEdited=true
                 let second=m.seriesOptions.first { $0.label == "第二套" }!.id
                 m.switchSeries(second, autoRecognize:false)
@@ -65,7 +65,6 @@ class SeriesGuiTests(unittest.TestCase):
                 m.selectAllSources()
                 precondition(m.sources.filter { $0.chosen }.count == 2)
                 let rar = m.sources.firstIndex { $0.kind == "rar" }!
-                m.sources[rar].volume = "02"
                 precondition(m.duplicateSummary.contains("待選：2"))
                 m.setChosen(m.sources[rar].id, true)
                 precondition(m.duplicateSummary.contains("已各選一份"))
@@ -86,7 +85,7 @@ class SeriesGuiTests(unittest.TestCase):
                 precondition(m.sources.count == 2 && m.seriesOptions.count == 3)
                 precondition(m.sources.allSatisfy { !$0.chosen && $0.encrypted })
                 precondition(Set(m.sources.map { $0.volume }) == Set(["1", "2"]))
-                m.sources[0].volume = "1"; m.sources[0].chosen = true
+                m.sources[0].volume = "01"; m.sources[0].chosen = true
                 let moved=m.sources[0]; m.moveSource(moved,to:second)
                 precondition(m.selectedSeries == second && m.sources.count == 2)
                 precondition(!m.sources.first(where: { $0.id == moved.id })!.chosen)

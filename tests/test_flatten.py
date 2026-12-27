@@ -1,13 +1,37 @@
 import tempfile
 import unittest
 import zipfile
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+import comic_backend
 from comic_backend import describe, flat_page_names, populate, preview
 
 
 class FlattenTests(unittest.TestCase):
+    def test_import_preview_and_unpack_agree_on_nested_archive_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested, name, payload = root / 'nested.cbz', '001.png', b'page'
+            pages = root / 'pages'
+            pages.mkdir()
+            for depth in range(10):
+                layer = BytesIO()
+                with zipfile.ZipFile(layer, 'w') as archive:
+                    archive.writestr(name, payload)
+                name, payload = nested.name, layer.getvalue()
+                if depth >= 8:
+                    nested.write_bytes(payload)
+                    operations = (lambda: describe(nested), lambda: preview(nested, root / 'preview'),
+                                  lambda: populate(nested, pages))
+                    for operation in operations:
+                        if depth == 8:
+                            self.assertTrue(operation())
+                        else:
+                            with self.assertRaisesRegex(comic_backend.ComicError, '內層檔案過多'):
+                                operation()
+
     def test_preserve_chapter_order_and_page_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -81,18 +105,20 @@ class FlattenTests(unittest.TestCase):
             self.assertIn('另保留 1 張', info['source_warnings'][0])
             pages = preview(archive, root / 'preview', tail_only=True)['pages']
             self.assertEqual([p['label'] for p in pages], ['003.png', '002.png', '001.png'])
-            pages = populate(archive, out)
+            with patch.object(comic_backend, 'zip_page_plan', wraps=comic_backend.zip_page_plan) as make_plan:
+                pages = populate(archive, out)
+            self.assertEqual(make_plan.call_count, 1)
             self.assertEqual([p.name for p in pages], ['0001.png', '0002.png', '0003.png', '0004.png'])
             self.assertEqual([p.read_bytes() for p in pages], [b'page one', b'page two', b'page three', b'unmapped asset'])
 
-    def test_partial_and_unreadable_epub_spines_never_drop_images(self):
+    def test_missing_epub_spine_page_blocks_export_but_broken_package_retains_raw_images(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for opf, expected in [
                 ('<package><manifest><item id="a" href="pages/absent.xhtml"/>'
                  '<item id="b" href="image/002.png"/>'
                  '</manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>',
-                 [b'two', b'one']),
+                 None),
                 ('<invalid', [b'one', b'two']),
             ]:
                 archive = root / 'book.epub'
@@ -105,7 +131,13 @@ class FlattenTests(unittest.TestCase):
                 self.assertEqual(info['page_count'], 2)
                 self.assertTrue(info['source_warnings'])
                 with tempfile.TemporaryDirectory(dir=root) as out:
-                    self.assertEqual([p.read_bytes() for p in populate(archive, out)], expected)
+                    if expected is None:
+                        self.assertIn('pages/absent.xhtml', info['source_warnings'][0])
+                        with self.assertRaisesRegex(comic_backend.ComicError, '無法保留的項目.*pages/absent.xhtml'):
+                            populate(archive, out)
+                        self.assertEqual(list(Path(out).iterdir()), [])
+                    else:
+                        self.assertEqual([p.read_bytes() for p in populate(archive, out)], expected)
 
     def test_nested_cbz_preview_unwraps_once_and_reads_only_tail_images(self):
         with tempfile.TemporaryDirectory() as tmp:

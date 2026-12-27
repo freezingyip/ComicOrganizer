@@ -27,7 +27,7 @@ class CopyrightGroupingGuiTests(unittest.TestCase):
                 else:
                     title='BLUE LOCK 藍色監獄 EPISODE 凪' if 'Vol.01' in name else ('BLUE LOCK 藍色監獄 EPISODE 止' if 'Vol.02' in name else ('BLUE LOCK藍色監獄' if 'Vol.36' in name else 'BLUE LOCK 藍色監獄'))
                     vol='37' if name == 'B' else ('36' if 'Vol.36' in name else ('2' if 'Vol.02' in name else '1'))
-                    print(json.dumps({'ok':True,'identified':True,'confidence':'high','title':title,'volume':vol,'authors':[{'role':'作者','name':'金城宗幸'}],'publisher':'東立','warnings':[],'preview_pages':[]}))
+                    print(json.dumps({'ok':True,'identified':True,'confidence':'high','title':title,'volume':vol,'authors':[{'role':'作者','name':'金城宗幸'}],'publisher':'東立','warnings':[],'evidence_text':name,'preview_pages':[]}))
             '''))
             source = (ROOT/'ComicOrganizer/ComicOrganizer.swift').read_text().replace('@main struct ComicOrganizerApp:', 'struct ComicOrganizerApp:')
             source += textwrap.dedent('''
@@ -42,6 +42,15 @@ class CopyrightGroupingGuiTests(unittest.TestCase):
                 precondition(m.authors == "金城宗幸" && m.publisher == "東立")
                 let distinct = m.seriesOptions.first { $0.label.contains("EPISODE 凪") }!
                 let possibleTypo = m.seriesOptions.first { $0.label.contains("EPISODE 止") }!
+                let original = m.selectedSeries
+                let possiblePreview = m.sources.first { $0.name == "B" }!
+                precondition(m.selectedSource == possiblePreview.id && m.previewText == "B")
+                m.moveSource(possiblePreview, to: distinct.id)
+                m.switchSeries(original, autoRecognize: false)
+                precondition(m.sources.count == 1 && m.selectedSource == m.sources[0].id)
+                precondition(m.previewText == m.sources[0].name)
+                m.switchSeries(distinct.id, autoRecognize: false)
+                m.moveSource(possiblePreview, to: original)
                 m.switchSeries(possibleTypo.id, autoRecognize:false)
                 precondition(m.metadataWarnings.contains { $0.contains("相近") })
                 m.mergeCurrentSeries(to: distinct.id)
@@ -104,6 +113,9 @@ class CopyrightGroupingGuiTests(unittest.TestCase):
             (d/'comic_backend.py').write_text("import json,sys\nprint("+repr(payload)+" if sys.argv[1]=='scan' else json.dumps({'ok':True,'pages':[{'path':'/tmp/no-such-preview.png','label':'page'}]}))\n")
             (d/'comic_identify.py').write_text(textwrap.dedent('''\
                 import sys,json,os
+                if 'failed-recognition' in sys.argv:
+                    print(json.dumps({'ok':False,'error':'無法讀取測試卷'}))
+                    sys.exit(1)
                 if os.path.basename(sys.argv[1]) == 'B' and '--password' not in sys.argv:
                     out={'ok':True,'identified':False,'confidence':'none','title':'','warnings':[]}
                 else:
@@ -123,6 +135,14 @@ class CopyrightGroupingGuiTests(unittest.TestCase):
                 precondition(!m.busy && m.seriesOptions.count == 1 && m.title == "BLUE LOCK 藍色監獄")
                 precondition(m.sources.count == 2 && m.sources.first(where: { $0.name == "B" })?.volume == "37")
                 precondition(m.sources.allSatisfy { !$0.chosen })
+                let previousPreview = m.selectedSource
+                let previousPaths = m.previewPaths
+                let failing = m.sources.firstIndex { $0.id != previousPreview }!
+                m.sources[failing].password = "failed-recognition"
+                m.recognize(m.sources[failing])
+                for _ in 0..<200 { if !m.busy { break }; try? await Task.sleep(nanoseconds:50_000_000) }
+                precondition(m.status.contains("無法讀取測試卷"))
+                precondition(m.selectedSource == previousPreview && m.previewPaths == previousPaths)
                 print("PASS")
               }
             }

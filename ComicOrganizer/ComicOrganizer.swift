@@ -25,9 +25,14 @@ struct Source: Identifiable {
     var identifiedCredits: [CreatorCredit] = []
     var uncertainCredits: [CreatorCredit] = []
     var identifiedPublisher = ""
+    var publisherEvidence: String?
     var identificationWarnings: [String] = []
     var sourceWarnings: [String] = []
     var identifiedPreviewPaths: [String] = []
+    var previewPageIDs: [String: String] = [:]
+    var creditPages: [CreditPage] = []
+    var textEvidencePages: [String: String] = [:]
+    var cachedPreviewSignature: String?
     var colophonPreviewPath: String?
     var colophonText: String?
     var identificationAttempted = false
@@ -72,6 +77,16 @@ private struct SourceStamp {
         let changed = stat.st_ctimespec
         return Data("\(path.utf8.count):\(path):\(identity):\(stat.st_size):\(modified.tv_sec):\(modified.tv_nsec):\(changed.tv_sec):\(changed.tv_nsec)\n".utf8)
     }
+
+    static func overwriteStamp(_ path: String) -> String? {
+        var entry = Darwin.stat()
+        guard Darwin.lstat(path, &entry) == 0, entry.st_mode & S_IFMT == S_IFREG else { return nil }
+        let modified = entry.st_mtimespec
+        let changed = entry.st_ctimespec
+        let modifiedNS = Int64(modified.tv_sec) * 1_000_000_000 + Int64(modified.tv_nsec)
+        let changedNS = Int64(changed.tv_sec) * 1_000_000_000 + Int64(changed.tv_nsec)
+        return "\(entry.st_dev):\(entry.st_ino):\(entry.st_size):\(modifiedNS):\(changedNS)"
+    }
 }
 
 private final class RecognitionCache: @unchecked Sendable {
@@ -79,6 +94,7 @@ private final class RecognitionCache: @unchecked Sendable {
         let label: String
         let image: Data
         let isEvidence: Bool
+        let pageID: String?
     }
 
     private struct Record: Codable {
@@ -155,7 +171,9 @@ private final class RecognitionCache: @unchecked Sendable {
             for (index, preview) in record.previews.enumerated() {
                 let image = directory.appendingPathComponent("cached-\(index).jpg")
                 try preview.image.write(to: image, options: .atomic)
-                previews.append(["path": image.path, "label": preview.label])
+                var entry = ["path": image.path, "label": preview.label]
+                if let pageID = preview.pageID { entry["page_id"] = pageID }
+                previews.append(entry)
                 if preview.isEvidence { result["evidence_path"] = image.path }
             }
             result["preview_pages"] = previews
@@ -181,16 +199,16 @@ private final class RecognitionCache: @unchecked Sendable {
     }
 
     func save(_ result: [String: Any], path: String, signature: String, control: ScanControl) {
+        let warnings = result["warnings"] as? [String] ?? []
         guard !control.isStopped, result["ok"] as? Bool == true,
               let checked = result["pages_checked"] as? Int, checked > 0,
-              !(result["warnings"] as? [String] ?? []).contains(where: { $0.hasPrefix("本機文字辨識錯誤") }),
+              !warnings.contains(where: { $0.hasPrefix("本機文字辨識錯誤") || $0.hasPrefix("部分版權候選頁無法讀取") }),
               result["identified"] as? Bool == true || result["credits_verified"] as? Bool == true
-                || result["fallback_eligible"] as? Bool == true,
-              self.signature(for: path) == signature else { return }
+                || result["fallback_eligible"] as? Bool == true else { return }
         let allowedFields: Set<String> = [
             "ok", "identified", "confidence", "title", "volume", "authors", "author_candidates",
-            "publisher", "warnings", "evidence_page", "evidence_text", "credits_verified",
-            "pages_checked", "pages_available", "page_count", "fallback_eligible",
+            "publisher", "publisher_evidence", "warnings", "evidence_page", "evidence_text", "credits_verified",
+            "pages_checked", "pages_available", "page_count", "fallback_eligible", "credit_pages", "text_evidence_pages",
         ]
         let payload = result.filter { allowedFields.contains($0.key) }
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
@@ -201,9 +219,9 @@ private final class RecognitionCache: @unchecked Sendable {
         for page in pages {
             guard let path = page["path"] as? String, let label = page["label"] as? String,
                   let image = thumbnail(at: path) else { return }
-            previews.append(Preview(label: label, image: image, isEvidence: path == evidence))
+            previews.append(Preview(label: label, image: image, isEvidence: path == evidence, pageID: page["page_id"] as? String))
         }
-        guard !previews.isEmpty || result["evidence_text"] as? String != nil,
+        guard !previews.isEmpty || result["evidence_text"] as? String != nil || result["fallback_eligible"] as? Bool == true,
               let encoded = try? JSONEncoder().encode(Record(version: version, signature: signature, result: data, previews: previews)),
               encoded.count <= maxRecordSize, !control.isStopped else { return }
         let manager = FileManager.default
@@ -342,7 +360,6 @@ struct SeriesState {
     var previewIndex = 0
     var previewText: String?
     var selectedSource: UUID?
-    var results: [String] = []
     var titleEdited = false
     var authorsEdited = false
     var publisherEdited = false
@@ -461,6 +478,12 @@ struct CreatorCredit {
     let name: String
 }
 
+struct CreditPage {
+    let role: String
+    let name: String
+    let page: String
+}
+
 struct AuthorEvidence {
     let names: String
     let confirmed: [CreatorCredit]
@@ -491,10 +514,36 @@ struct AuthorEvidence {
 extension Source {
     var hasAuthorEvidence: Bool { !authorKey(identifiedAuthors).isEmpty || !uncertainCredits.isEmpty }
 
+    var publisherStrength: Int {
+        Self.publisherStrength(identifiedPublisher, publisherEvidence)
+    }
+
+    static func publisherStrength(_ name: String, _ evidence: String?) -> Int {
+        if name.isEmpty { return 0 }
+        if evidence == "brand" { return 1 }
+        if evidence == "distribution" { return 2 }
+        return 3
+    }
+
     mutating func setAuthorEvidence(_ evidence: AuthorEvidence) {
         identifiedAuthors = evidence.names
         identifiedCredits = evidence.confirmed
         uncertainCredits = evidence.uncertain
+    }
+
+    mutating func setEvidencePages(_ result: [String: Any], signature: String? = nil) {
+        previewPageIDs = [:]
+        for item in result["preview_pages"] as? [[String: Any]] ?? [] {
+            if let path = item["path"] as? String, let page = item["page_id"] as? String {
+                previewPageIDs[path] = page
+            }
+        }
+        creditPages = (result["credit_pages"] as? [[String: String]] ?? []).compactMap {
+            guard let role = $0["role"], let name = $0["name"], let page = $0["page"] else { return nil }
+            return CreditPage(role: role, name: name, page: page)
+        }
+        textEvidencePages = result["text_evidence_pages"] as? [String: String] ?? [:]
+        cachedPreviewSignature = signature
     }
 
     var authorSourceLabel: String {
@@ -604,11 +653,39 @@ func authorCandidates(_ group: [Source]) -> [AuthorCandidate] {
     seriesAuthors(group).candidates
 }
 
-func seriesPublishers(_ group: [Source]) -> Set<String> {
-    let titled = group.filter { !$0.identifiedTitle.isEmpty }.map(\.identifiedPublisher).filter { !$0.isEmpty }
-    if !titled.isEmpty { return Set(titled) }
-    let credited = group.map(\.identifiedPublisher).filter { !$0.isEmpty }
-    return Set(credited.isEmpty ? group.map(\.fallbackPublisher).filter { !$0.isEmpty } : credited)
+// Keep the same evidence priority used during the initial scan: confirmed
+// titles first, then other verified credits, and finally filename fallback.
+private func isPublisherConflictWarning(_ message: String) -> Bool {
+    message.hasPrefix("此系列") && message.contains("出版社辨識結果不一致")
+}
+private func publisherReview(_ group: [Source]) -> (value: String, warning: String?) {
+    let credited = group.filter { !$0.identifiedPublisher.isEmpty }
+    let strongest = credited.map(\.publisherStrength).max() ?? 0
+    let primary = credited.filter { $0.publisherStrength == strongest }
+    let titled = primary.filter { !$0.identifiedTitle.isEmpty }
+    let candidates = !titled.isEmpty ? titled : (!primary.isEmpty ? primary : group.filter { !$0.fallbackPublisher.isEmpty })
+    let values = Set(candidates.map { !$0.identifiedPublisher.isEmpty ? $0.identifiedPublisher : $0.fallbackPublisher })
+    guard values.count > 1 else { return (values.first ?? "", nil) }
+    let details = candidates.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map { item in
+        let number = item.volume.isEmpty ? item.name : "\(item.numberKind == "chapter" ? "第" : "Vol.")\(item.volume)（\(item.name)）"
+        let value = item.identifiedPublisher.isEmpty ? item.fallbackPublisher : item.identifiedPublisher
+        return "\(number)：\(value)"
+    }.joined(separator: "；")
+    let evidence = !credited.isEmpty ? "版權頁" : "檔名"
+    return ("", "此系列\(evidence)的出版社辨識結果不一致：\(details)。請核對。")
+}
+private func applyingPublisherReview(_ group: [Source], publisher: inout String, edited: Bool, filenameWarnings: inout [String], metadataWarnings: inout [String]) {
+    let review = publisherReview(group)
+    if !edited { publisher = review.value }
+    filenameWarnings.removeAll(where: isPublisherConflictWarning)
+    metadataWarnings.removeAll(where: isPublisherConflictWarning)
+    if let warning = review.warning {
+        filenameWarnings.append(warning)
+        metadataWarnings.append(warning)
+    }
+}
+private func refreshPublisher(_ state: inout SeriesState) {
+    applyingPublisherReview(state.sources, publisher: &state.publisher, edited: state.publisherEdited, filenameWarnings: &state.filenameWarnings, metadataWarnings: &state.metadataWarnings)
 }
 
 @MainActor final class Model: ObservableObject {
@@ -634,10 +711,17 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     private var scanControl: ScanControl?
     private var previewDirectory: URL?
     @Published var preview: NSImage?
+    @Published var enlargedCopyrightImage: NSImage?
+    @Published private(set) var originalPreviewStatus: String?
+    private var zoomRequest: UUID?
     @Published var previewPaths: [String] = []
     @Published var previewIndex = 0
     @Published var previewText: String?
-    @Published var results: [String] = []
+    @Published private var packResults: [(sourceID: UUID, message: String)] = []
+    var results: [String] {
+        let currentIDs = Set(sources.map(\.id))
+        return packResults.compactMap { currentIDs.contains($0.sourceID) ? $0.message : nil }
+    }
     @Published var missing = ""
     @Published var metadataWarnings: [String] = []
     var filenameWarnings: [String] = []
@@ -679,6 +763,9 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     var mergeableSeriesOptions: [SeriesOption] {
         seriesOptions.filter { $0.id != selectedSeries && seriesStates[$0.id]?.numberKind == numberKind }
     }
+    var mergeableUnknownSeriesOptions: [SeriesOption] {
+        mergeableSeriesOptions.filter { !$0.confident && !$0.inferred }
+    }
     var authorReview: SeriesAuthorReview { seriesAuthors(sources, roleChoices: authorRoleChoices) }
     var authorReviewWarning: String? { authorsEdited ? nil : authorReview.warning }
 
@@ -709,15 +796,69 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         persistAuthorChoice()
     }
 
-    func showAuthorEvidence(_ source: Source) {
+    func showAuthorEvidence(_ source: Source, candidate: AuthorCandidate? = nil) {
         guard !busy else { return }
-        let index = source.colophonPreviewPath.flatMap { source.identifiedPreviewPaths.firstIndex(of: $0) }
-        guard source.colophonText != nil || index != nil else { return }
+        let reading = candidate.flatMap { choice in
+            source.creditPages.first { $0.role == choice.role && authorKey($0.name) == authorKey(choice.name) }
+        }
+        let directPath = reading.flatMap { match in
+            source.identifiedPreviewPaths.first { source.previewPageIDs[$0] == match.page }
+        }
+        let directText = reading.flatMap { source.textEvidencePages[$0.page] }
+        let index = (directPath ?? source.colophonPreviewPath).flatMap { source.identifiedPreviewPaths.firstIndex(of: $0) }
+        let text = directText ?? (directPath == nil ? source.colophonText : nil)
+        guard text != nil || index != nil else { return }
         selectedSource = source.id
         previewPaths = source.identifiedPreviewPaths
-        previewText = source.colophonText
-        previewIndex = source.colophonText == nil ? (index ?? 0) : -1
+        previewText = text
+        previewIndex = text == nil ? (index ?? 0) : -1
         preview = previewPaths.indices.contains(previewIndex) ? NSImage(contentsOfFile: previewPaths[previewIndex]) : nil
+    }
+
+    func openCopyrightImage(_ image: NSImage) {
+        enlargedCopyrightImage = image
+        originalPreviewStatus = nil
+        guard previewPaths.indices.contains(previewIndex),
+              let source = sources.first(where: { $0.id == selectedSource }),
+              let page = source.previewPageIDs[previewPaths[previewIndex]],
+              let expected = source.cachedPreviewSignature, let cache = recognitionCache else { return }
+        let token = UUID()
+        zoomRequest = token
+        originalPreviewStatus = "正在載入原圖…"
+        let py = python
+        let script = resources.appendingPathComponent("comic_backend.py").path
+        DispatchQueue.global(qos: .userInitiated).async {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("comic-zoom-\(token)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            var data: Data?
+            if cache.signature(for: source.path) == expected,
+               (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])) != nil {
+                let args = [script, "preview", source.path, "--page-id", page, "--output", folder.path]
+                if let result = try? Self.run(py, args),
+                   cache.signature(for: source.path) == expected,
+                   let entry = (result["pages"] as? [[String: Any]])?.first,
+                   let path = entry["path"] as? String {
+                    data = try? Data(contentsOf: URL(fileURLWithPath: path))
+                }
+            }
+            let original = data
+            DispatchQueue.main.async {
+                guard self.zoomRequest == token else { return }
+                if let original, let image = NSImage(data: original) {
+                    self.enlargedCopyrightImage = image
+                    self.originalPreviewStatus = nil
+                } else {
+                    self.originalPreviewStatus = "原圖無法載入，正在顯示縮圖。"
+                }
+            }
+        }
+    }
+
+    func closeCopyrightImage() {
+        zoomRequest = nil
+        enlargedCopyrightImage = nil
+        originalPreviewStatus = nil
     }
 
     let python = ["/Library/Frameworks/Python.framework/Versions/3.13/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
@@ -834,7 +975,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         state.publisher = publisher; state.edition = edition; state.numberKind = numberKind; state.missing = missing
         state.metadataWarnings = metadataWarnings; state.filenameWarnings = filenameWarnings
         state.previewPaths = previewPaths; state.previewIndex = previewIndex; state.previewText = previewText; state.selectedSource = selectedSource
-        state.results = results; state.titleEdited = titleEdited; state.authorsEdited = authorsEdited
+        state.titleEdited = titleEdited; state.authorsEdited = authorsEdited
         state.publisherEdited = publisherEdited; state.editionEdited = editionEdited
         state.recognitionAttempted = recognitionAttempted
         seriesStates[selectedSeries] = state
@@ -848,7 +989,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         metadataWarnings = next.metadataWarnings; filenameWarnings = next.filenameWarnings
         previewPaths = next.previewPaths; previewIndex = next.previewIndex; previewText = next.previewText; selectedSource = next.selectedSource
         preview = previewPaths.indices.contains(previewIndex) ? NSImage(contentsOfFile: previewPaths[previewIndex]) : nil
-        results = next.results; titleEdited = next.titleEdited; authorsEdited = next.authorsEdited
+        titleEdited = next.titleEdited; authorsEdited = next.authorsEdited
         publisherEdited = next.publisherEdited; editionEdited = next.editionEdited
         recognitionAttempted = next.recognitionAttempted
         if let option = seriesOptions.first(where: { $0.id == key }) {
@@ -859,6 +1000,9 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
             recognize(first)
         }
     }
+    private func refreshCurrentPublisher() {
+        applyingPublisherReview(sources, publisher: &publisher, edited: publisherEdited, filenameWarnings: &filenameWarnings, metadataWarnings: &metadataWarnings)
+    }
     func missingVolumes(_ group: [Source]) -> String {
         let volumes = Set(group.compactMap { Int($0.volume) }.filter { $0 > 0 })
         guard let maxVol = volumes.max(), maxVol <= 200 else { return "" }
@@ -868,25 +1012,41 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     func moveSource(_ source: Source, to targetKey: String, manual: Bool = true) {
         guard !busy, !selectedSeries.isEmpty, targetKey != selectedSeries,
               var destination = seriesStates[targetKey], let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
+        guard destination.numberKind == (manual ? numberKind : source.numberKind) else {
+            status = "單話與單行本不能合併到同一系列。"
+            return
+        }
         saveCurrentSeries()
         var moved = sources.remove(at: index)
         if manual { moved.manuallyGrouped = true }
         // Regrouping never silently schedules work, particularly if it creates a duplicate.
         moved.chosen = false
         destination.sources.append(moved)
-        if !moved.volume.isEmpty {
-            let matching = destination.sources.indices.filter { destination.sources[$0].volume == moved.volume }
-            if matching.count > 1 { for i in matching { destination.sources[i].chosen = false } }
+        if let key = Self.numberKey(moved.volume, kind: destination.numberKind),
+           let matching = Self.numberGroups(destination.sources, kind: destination.numberKind)[key], matching.count > 1 {
+            for i in matching { destination.sources[i].chosen = false }
         }
         destination.sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         destination.missing = missingVolumes(destination.sources)
         if !destination.authorsEdited {
             destination.authors = seriesAuthors(destination.sources, roleChoices: destination.authorRoleChoices).value
         }
+        refreshPublisher(&destination)
         seriesStates[targetKey] = destination
         let oldKey = selectedSeries
+        if selectedSource == moved.id {
+            selectedSource = nil
+            previewPaths = []
+            previewText = nil
+            previewIndex = 0
+            preview = nil
+            if let evidence = sources.first(where: { $0.colophonPreviewPath != nil || $0.colophonText != nil }) {
+                showAuthorEvidence(evidence)
+            }
+        }
         missing = missingVolumes(sources)
         if !authorsEdited { authors = authorReview.value }
+        refreshCurrentPublisher()
         saveCurrentSeries()
         if sources.isEmpty {
             seriesStates.removeValue(forKey: oldKey)
@@ -906,7 +1066,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
             var copy = item; copy.manuallyGrouped = true; copy.chosen = false; return copy
         })
         target.sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        let byNumber = Dictionary(grouping: target.sources.indices.filter { !target.sources[$0].volume.isEmpty }, by: { target.sources[$0].volume })
+        let byNumber = Self.numberGroups(target.sources, kind: target.numberKind)
         for duplicates in byNumber.values where duplicates.count > 1 { for i in duplicates { target.sources[i].chosen = false } }
         target.missing = missingVolumes(target.sources)
         if !target.authorsEdited {
@@ -915,6 +1075,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         let notice = "已手動合併系列，請核對書名、作者與卷數。"
         if !target.filenameWarnings.contains(notice) { target.filenameWarnings.append(notice) }
         target.metadataWarnings = target.filenameWarnings
+        refreshPublisher(&target)
         seriesStates[targetKey] = target
         seriesStates.removeValue(forKey: oldKey)
         seriesOptions.removeAll { $0.id == oldKey }
@@ -924,7 +1085,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     }
     func mergeUnknownSources() {
         guard !busy, !selectedSeries.isEmpty else { return }
-        let unknown = seriesOptions.filter { !$0.confident && !$0.inferred && $0.id != selectedSeries }
+        let unknown = mergeableUnknownSeriesOptions
         guard !unknown.isEmpty else { return }
         saveCurrentSeries()
         guard var current = seriesStates[selectedSeries] else { return }
@@ -942,7 +1103,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         current.sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         // When grouping creates duplicate volume numbers, require the user to
         // choose again. Already-built RARs are never auto-selected.
-        let byVolume = Dictionary(grouping: current.sources.indices.filter { !current.sources[$0].volume.isEmpty }, by: { current.sources[$0].volume })
+        let byVolume = Self.numberGroups(current.sources, kind: current.numberKind)
         for indices in byVolume.values where indices.count > 1 { for i in indices { current.sources[i].chosen = false } }
         for i in current.sources.indices where ["rar", "cbr"].contains(current.sources[i].kind.lowercased()) { current.sources[i].chosen = false }
         let volumes = Set(current.sources.compactMap { Int($0.volume) }.filter { $0 > 0 })
@@ -953,12 +1114,14 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         current.filenameWarnings = current.filenameWarnings.filter { !$0.contains("此來源單獨處理") }
         current.filenameWarnings.append("已合併未確認來源，請核對系列書名及卷數。")
         current.metadataWarnings = current.filenameWarnings
+        refreshPublisher(&current)
         seriesStates[selectedSeries] = current
         sources = current.sources; missing = current.missing
         if !authorsEdited {
             authors = authorReview.value
             seriesStates[selectedSeries]?.authors = authors
         }
+        publisher = current.publisher
         filenameWarnings = current.filenameWarnings; metadataWarnings = current.metadataWarnings
         status = "已把 \(moved) 個未確認來源移到目前系列。請確認分組及勾選。"
     }
@@ -998,7 +1161,8 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         let paths = urls.map(\.path)
         let path = directory ? first.path : first.deletingLastPathComponent().path
         selectionLabel = urls.count == 1 ? first.path : "已選取 \(urls.count) 個檔案，輸出至各檔案所在的資料夾"
-        busy = true; folder = directory ? path : ""; sources = []; results = []; preview = nil; previewPaths = []; previewText = nil; previewIndex = 0; missing = ""
+        busy = true; folder = directory ? path : ""; sources = []; packResults = []; preview = nil; previewPaths = []; previewText = nil; previewIndex = 0; missing = ""
+        packOutcomes = [:]
         selectedSeries = ""; seriesOptions = []; seriesStates = [:]; recognitionAttempted = false; authorRoleChoices = [:]
         title = URL(fileURLWithPath: path).lastPathComponent; authors = ""; publisher = ""; edition = "電子版"; numberKind = "volume"; metadataWarnings = []; filenameWarnings = []; titleEdited = false; authorsEdited = false; publisherEdited = false; editionEdited = false; status = "正在掃描漫畫來源…"
         let script = resources.appendingPathComponent("comic_backend.py").path
@@ -1013,7 +1177,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let savedChoices = authorStore?.load() ?? []
-                let json = try Self.run(py, [script, "scan"] + paths, control: control)
+                let json = try Self.run(py, [script, "scan", "--ocr-plans"] + paths, control: control)
                 let raw = json["sources"] as? [[String: Any]] ?? []
                 struct Entry { let source: Source; let series: String?; let confident: Bool; let inferred: Bool }
                 var loaded: [Entry] = []
@@ -1048,8 +1212,22 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                             let result: [String: Any]
                             if let signature, let saved = cache?.load(path: source.path, signature: signature, previewsAt: previewDir) {
                                 result = saved
+                                try Self.checkRecognitionSource(source.path, signature: signature, cache: cache)
+                                source.setEvidencePages(result, signature: signature)
                             } else {
-                                result = try Self.runIdentify(py, [identify, source.path, "--output", previewDir.path, "--evidence-only"], control: control)
+                                var args = [identify, source.path, "--output", previewDir.path, "--evidence-only"]
+                                let planURL = previewRoot.appendingPathComponent("plan-\(index).json")
+                                if let plan = item["ocr_plan"] as? [String: Any],
+                                   let data = try? JSONSerialization.data(withJSONObject: plan),
+                                   (try? FileManager.default.createDirectory(at: previewRoot, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])) != nil,
+                                   (try? data.write(to: planURL, options: .atomic)) != nil {
+                                    args += ["--ocr-plan", planURL.path]
+                                }
+                                defer { try? FileManager.default.removeItem(at: planURL) }
+                                result = try Self.runIdentify(py, args, control: control)
+                                try Self.checkRecognitionSource(source.path, signature: signature, cache: cache)
+                                source.setEvidencePages(result)
                                 if let signature { cache?.save(result, path: source.path, signature: signature, control: control) }
                             }
                             source.identifiedPreviewPaths = (result["preview_pages"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
@@ -1065,6 +1243,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                             if verified || creditsVerified {
                                 source.setAuthorEvidence(authorEvidence)
                                 source.identifiedPublisher = result["publisher"] as? String ?? ""
+                                source.publisherEvidence = result["publisher_evidence"] as? String
                             }
                             if verified {
                                 verifiedTitle = recognized
@@ -1137,15 +1316,15 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                     for option in options {
                         var state = SeriesState()
                         var group = buckets[option.id] ?? []
+                        state.numberKind = group.first?.numberKind ?? "volume"
                         // Existing archives are never selected for repacking without
                         // an explicit user choice. Duplicate detection is per series.
-                        let byVolume = Dictionary(grouping: group.indices.filter { !group[$0].volume.isEmpty }, by: { group[$0].volume })
+                        let byVolume = Self.numberGroups(group, kind: state.numberKind)
                         for indices in byVolume.values where indices.count == 1 {
                             let i = indices[0]
                             if group[i].error == nil && !group[i].encrypted && !["rar", "cbr"].contains(group[i].kind.lowercased()) { group[i].chosen = true }
                         }
                         state.sources = group
-                        state.numberKind = group.first?.numberKind ?? "volume"
                         state.title = option.title ?? ""
                         if let previewSource = group.first(where: { $0.colophonPreviewPath != nil || $0.colophonText != nil })
                             ?? group.first(where: { !$0.identifiedPreviewPaths.isEmpty }) {
@@ -1168,9 +1347,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         } else {
                             state.authors = seriesAuthors(group).value
                         }
-                        let publisherValues = seriesPublishers(group)
-                        if publisherValues.count == 1 { state.publisher = publisherValues.first! }
-                        else if publisherValues.count > 1 { state.filenameWarnings.append("此系列版權頁的出版社辨識結果不一致，請核對。") }
+                        refreshPublisher(&state)
                         if !confirmedAuthors.isEmpty && group.contains(where: { !$0.fallbackAuthors.isEmpty && !confirmedAuthors.map(authorKey).contains(authorKey($0.fallbackAuthors)) }) {
                             state.filenameWarnings.append("檔名推測的作者與版權頁不同，已優先採用版權頁，請核對。")
                         }
@@ -1206,9 +1383,16 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         return value
     }
 
+    nonisolated private static func checkRecognitionSource(_ path: String, signature: String?, cache: RecognitionCache?) throws {
+        if let signature, cache?.signature(for: path) != signature {
+            throw NSError(domain: "ComicOrganizer", code: 9,
+                          userInfo: [NSLocalizedDescriptionKey: "辨識期間來源已變更，請重新匯入或辨識。"])
+        }
+    }
+
     func recognize(_ source: Source) {
         guard !busy else { return }
-        busy = true; recognitionAttempted = true; selectedSource = source.id; status = "正在擷取並辨識版權頁…"
+        busy = true; recognitionAttempted = true; status = "正在擷取並辨識版權頁…"
         let py = python
         let identify = resources.appendingPathComponent("comic_identify.py").path
         let initialTitle = title, initialAuthors = authors, initialPublisher = publisher
@@ -1224,17 +1408,22 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
             do {
                 let signature = cache?.signature(for: source.path)
                 let result = try Self.runIdentify(py, identifyArgs, control: control)
+                try Self.checkRecognitionSource(source.path, signature: signature, cache: cache)
                 if let signature { cache?.save(result, path: source.path, signature: signature, control: control) }
                 let pages = result["preview_pages"] as? [[String: Any]] ?? []
                 let paths = pages.compactMap { $0["path"] as? String }
                 let text = Self.textEvidence(result)
-                guard !paths.isEmpty || text != nil else { throw NSError(domain:"ComicOrganizer",code:3,userInfo:[NSLocalizedDescriptionKey:"沒有可供辨識的頁面"]) }
+                let checked = result["pages_checked"] as? Int ?? 0
+                let available = result["pages_available"] as? Int ?? 0
+                guard !paths.isEmpty || text != nil || available > 0 || checked > 0 else { throw NSError(domain:"ComicOrganizer",code:3,userInfo:[NSLocalizedDescriptionKey:"沒有可供辨識的頁面"]) }
                 let recognized = (result["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let identified = (result["identified"] as? Bool ?? false) && (result["confidence"] as? String ?? "") == "high" && !recognized.isEmpty
                 let creditsVerified = result["credits_verified"] as? Bool ?? false
                 let authorEvidence = AuthorEvidence(result)
                 let auth = authorEvidence.names
                 let publisher = result["publisher"] as? String ?? ""
+                let publisherEvidence = result["publisher_evidence"] as? String
+                let publisherStrength = Source.publisherStrength(publisher, publisherEvidence)
                 let volume = result["volume"] as? String ?? ""
                 let pageCount = result["page_count"] as? Int
                 let evidence = result["evidence_page"] as? String ?? ""
@@ -1242,16 +1431,19 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                 let matchingPath = evidencePath.flatMap { paths.firstIndex(of: $0) }
                 let matchingLabel = pages.first { ($0["label"] as? String ?? "") == evidence }?["path"] as? String
                 let pageIndex = text != nil ? -1 : (matchingPath ?? matchingLabel.flatMap { paths.firstIndex(of: $0) } ?? paths.count - 1)
+                let sourceWarnings = result["source_warnings"] as? [String] ?? source.sourceWarnings
                 let warnings = (result["warnings"] as? [String] ?? [])
-                    .filter { !authorEvidence.containsAlternative(for: $0) } + source.sourceWarnings
+                    .filter { !authorEvidence.containsAlternative(for: $0) } + sourceWarnings
                 DispatchQueue.main.async {
+                    self.selectedSource = source.id
                     self.previewPaths = paths; self.previewIndex = pageIndex; self.previewText = text
                     self.preview = paths.indices.contains(pageIndex) ? NSImage(contentsOfFile: paths[pageIndex]) : nil
                     self.busy = false
                     self.identifying = false; self.scanControl = nil
                     guard let index = self.sources.firstIndex(where: { $0.id == source.id }) else { return }
                     var updated = self.sources[index]
-                    if let pageCount, pageCount > 0 {
+                    updated.sourceWarnings = sourceWarnings
+                    if let pageCount, pageCount > 0, checked > 0 || !paths.isEmpty || text != nil {
                         updated.count = pageCount
                         updated.error = nil
                         if !source.password.isEmpty { updated.encrypted = false }
@@ -1260,16 +1452,17 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         updated.identifiedPreviewPaths = paths
                         updated.colophonPreviewPath = evidencePath
                         updated.colophonText = text
+                        updated.setEvidencePages(result)
                     }
                     guard identified else {
-                        let checked = result["pages_checked"] as? Int ?? 0
-                        let available = result["pages_available"] as? Int ?? 0
                         if creditsVerified {
                             if !authorEvidence.isEmpty && (updated.identifiedTitle.isEmpty || !updated.hasAuthorEvidence) {
                                 updated.setAuthorEvidence(authorEvidence)
                             }
-                            if !publisher.isEmpty && (updated.identifiedTitle.isEmpty || updated.identifiedPublisher.isEmpty) {
+                            if publisherStrength > updated.publisherStrength
+                                || (!publisher.isEmpty && updated.identifiedTitle.isEmpty && publisherStrength == updated.publisherStrength) {
                                 updated.identifiedPublisher = publisher
+                                updated.publisherEvidence = publisherEvidence
                             }
                         }
                         updated.identificationWarnings = warnings
@@ -1287,7 +1480,6 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                                 if !self.seriesOptions.contains(where: { $0.id == desired }) {
                                     self.seriesOptions.append(SeriesOption(id: desired, label: "推測：" + updated.suggestedSeries, confident: false, inferred: true, title: updated.suggestedSeries))
                                     var newState = SeriesState(); newState.title = updated.suggestedSeries
-                                    newState.publisher = seriesPublishers([updated]).first ?? ""
                                     newState.numberKind = updated.numberKind; newState.previewPaths = paths
                                     newState.previewIndex = pageIndex; newState.previewText = text; newState.recognitionAttempted = true
                                     newState.filenameWarnings = updated.identificationWarnings
@@ -1297,8 +1489,6 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                                 if var target = self.seriesStates[desired] {
                                     target.previewPaths = paths; target.previewIndex = pageIndex; target.previewText = text
                                     target.selectedSource = updated.id; target.recognitionAttempted = true
-                                    let publishers = seriesPublishers(target.sources + [updated])
-                                    if !target.publisherEdited { target.publisher = publishers.count == 1 ? publishers.first! : "" }
                                     self.seriesStates[desired] = target
                                 }
                                 self.moveSource(updated, to: desired, manual: false)
@@ -1316,15 +1506,9 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                             if !self.authorsEdited && self.authors == initialAuthors {
                                 self.authors = self.authorReview.value
                             }
-                            if !self.publisherEdited && self.publisher == initialPublisher && (creditsVerified || self.publisher.isEmpty) {
-                                let publishers = seriesPublishers(self.sources)
-                                if !publishers.isEmpty { self.publisher = publishers.count == 1 ? publishers.first! : "" }
-                                if publishers.count > 1 {
-                                    updated.identificationWarnings.append("此系列版權頁的出版社辨識結果不一致，請核對。")
-                                }
-                            }
                         }
                         self.metadataWarnings = self.filenameWarnings + updated.identificationWarnings
+                        self.refreshCurrentPublisher()
                         self.status = canUseFilename ? "系列依檔名或資料夾推測，請核對。" : "請核對系列書名及編號。"
                         return
                     }
@@ -1332,7 +1516,11 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         copyrightSeriesKey(updated.identifiedTitle) != copyrightSeriesKey(recognized)
                     updated.identifiedTitle = recognized
                     if changedTitle || !authorEvidence.isEmpty { updated.setAuthorEvidence(authorEvidence) }
-                    if changedTitle || !publisher.isEmpty { updated.identifiedPublisher = publisher }
+                    if changedTitle || (publisherStrength > 0 && publisherStrength >= updated.publisherStrength) {
+                        updated.identifiedPublisher = publisher
+                        updated.publisherEvidence = publisherEvidence
+                    }
+                    let previousNumber = self.selectionKey(updated)
                     if updated.numberKind != "chapter" && !volume.isEmpty { updated.volume = volume }
                     updated.identificationWarnings = warnings
                     self.sources[index] = updated
@@ -1344,7 +1532,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         if !self.seriesOptions.contains(where: { $0.id == desired }) {
                             self.seriesOptions.append(SeriesOption(id: desired, label: recognized, confident: true, title: recognized))
                             var newState = SeriesState(); newState.title = recognized; newState.authors = auth
-                            newState.publisher = publisher; newState.numberKind = updated.numberKind
+                            newState.numberKind = updated.numberKind
                             newState.previewPaths = paths; newState.previewIndex = pageIndex; newState.previewText = text; newState.recognitionAttempted = true
                             self.seriesStates[desired] = newState
                         }
@@ -1356,6 +1544,10 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         self.moveSource(updated, to: desired, manual: false)
                         self.status = "已依版權頁將來源移到「\(recognized)」。請確認後勾選。"
                         return
+                    }
+                    if let key = self.selectionKey(updated), key != previousNumber,
+                       let duplicates = self.numberGroups[key], duplicates.count > 1 {
+                        for duplicate in duplicates { self.sources[duplicate].chosen = false }
                     }
                     var review = self.filenameWarnings + warnings
                     let manualConflict = updated.manuallyGrouped && desired != self.selectedSeries
@@ -1372,12 +1564,12 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                             review.append("作者已手動修改，保留輸入內容；版權頁辨識為「\(auth)」。")
                         }
                     }
-                    if !manualConflict && !publisher.isEmpty {
-                        if !self.publisherEdited && self.publisher == initialPublisher { self.publisher = publisher }
-                        else { review.append("出版社已手動修改，保留輸入內容；版權頁辨識為「\(publisher)」。") }
+                    if !manualConflict && !publisher.isEmpty && (self.publisherEdited || self.publisher != initialPublisher) {
+                        review.append("出版社已手動修改，保留輸入內容；版權頁辨識為「\(publisher)」。")
                     }
                     self.metadataWarnings = review
-                    self.status = review.isEmpty && self.authorReviewWarning == nil ? "辨識完成。請查看版權頁並確認資料。" : "請確認辨識結果，詳見欄位下方提醒。"
+                    self.refreshCurrentPublisher()
+                    self.status = self.metadataWarnings.isEmpty && self.authorReviewWarning == nil ? "辨識完成。請查看版權頁並確認資料。" : "請確認辨識結果，詳見欄位下方提醒。"
                 }
             } catch {
                 try? FileManager.default.removeItem(atPath: dir)
@@ -1399,6 +1591,13 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
     // Keep chapter identifiers as strings; decimal extras such as 364.2 must
     // never be parsed as a floating-point value, rounded or confused with 364.
     func chapterKey(_ raw: String) -> String? {
+        Self.numberKey(raw, kind: "chapter")
+    }
+
+    private static func numberKey(_ raw: String, kind: String) -> String? {
+        if kind != "chapter" {
+            return Int(raw).flatMap { $0 > 0 ? String($0) : nil }
+        }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard value.range(of: #"^[0-9]+(?:\.[0-9]+)?$"#, options: .regularExpression) != nil else { return nil }
         let parts = value.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
@@ -1411,13 +1610,15 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         return key
     }
     func selectionKey(_ source: Source) -> String? {
-        numberKind == "chapter" ? chapterKey(source.volume) :
-            Int(source.volume).flatMap { $0 > 0 ? String($0) : nil }
+        Self.numberKey(source.volume, kind: numberKind)
     }
     var numberGroups: [String: [Int]] {
+        Self.numberGroups(sources, kind: numberKind)
+    }
+    private static func numberGroups(_ sources: [Source], kind: String) -> [String: [Int]] {
         var groups: [String: [Int]] = [:]
         for (i, source) in sources.enumerated() {
-            if let key = selectionKey(source) { groups[key, default: []].append(i) }
+            if let key = numberKey(source.volume, kind: kind) { groups[key, default: []].append(i) }
         }
         return groups
     }
@@ -1472,7 +1673,7 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
             return "\(metadata)Ch.\(s.volume.trimmingCharacters(in:.whitespacesAndNewlines)).rar"
         }
         let n = Int(s.volume) ?? 0
-        return "\(metadata)Vol.\(String(format:"%02d", n)).rar"
+        return "\(metadata)Vol.\(String(format:"%02lld", Int64(n))).rar"
     }
 
     struct PackOutputPlan {
@@ -1568,9 +1769,93 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
         }
     }
 
+    enum PackAction: String {
+        case create = "建立"
+        case skip = "跳過"
+        case alternate = "另存新檔"
+        case overwrite = "覆蓋"
+    }
+
+    struct PackRow: Identifiable {
+        let source: Source
+        let destination: String
+        let conflict: PackOutputPlan.Collision?
+        let alternate: String?
+        let overwriteStamp: String?
+        var action: PackAction
+        var id: UUID { source.id }
+        var output: String { action == .alternate ? (alternate ?? destination) : destination }
+        var allowedActions: [PackAction] {
+            guard conflict != nil else { return [.create, .skip] }
+            return overwriteStamp == nil ? [.skip, .alternate] : [.skip, .alternate, .overwrite]
+        }
+        var conflictLabel: String? {
+            switch conflict {
+            case .source: return "與來源同名"
+            case .planned: return "與本批輸出同名"
+            case .existingFile: return "已有同名檔案"
+            case .existingDirectory: return "已有同名資料夾"
+            case nil: return nil
+            }
+        }
+    }
+
+    @Published private(set) var pendingPack: [PackRow] = []
+    private enum PackOutcome {
+        case unfinished, succeeded, failed, skipped
+    }
+    @Published private var packOutcomes: [UUID: PackOutcome] = [:]
+    private var isRetryPreview = false
+
+    private var retryableSources: [Source] {
+        sources.filter { packOutcomes[$0.id] == .failed || packOutcomes[$0.id] == .unfinished }
+    }
+
+    var retryableCount: Int { retryableSources.count }
+
+    func cancelPackPreview() {
+        pendingPack = []
+        isRetryPreview = false
+    }
+
+    func setPackAction(_ action: PackAction, for id: UUID) {
+        if let index = pendingPack.firstIndex(where: { $0.id == id }),
+           pendingPack[index].allowedActions.contains(action) {
+            pendingPack[index].action = action
+        }
+    }
+
+    func setPackConflicts(_ action: PackAction) {
+        guard action == .skip || action == .alternate else { return }
+        for index in pendingPack.indices where pendingPack[index].conflict != nil {
+            pendingPack[index].action = action
+        }
+    }
+
     func pack() {
+        preparePack(sources.filter(\.chosen), retrying: false)
+    }
+
+    func retryPack() {
         guard !busy else { return }
-        let chosen = sources.filter(\.chosen)
+        let retryable = retryableSources
+        guard !retryable.isEmpty else { return }
+        let chosenByNumber = Dictionary(grouping: retryable.filter(\.chosen), by: selectionKey)
+        let jobs = retryable.filter { source in
+            guard let key = selectionKey(source), let matches = chosenByNumber[key], matches.count == 1 else {
+                return true
+            }
+            return matches[0].id == source.id
+        }
+        preparePack(jobs, retrying: true)
+        if !pendingPack.isEmpty && pendingPack.allSatisfy({ $0.action == .create }) {
+            startPack()
+        }
+    }
+
+    private func preparePack(_ chosen: [Source], retrying: Bool) {
+        guard !busy else { return }
+        cancelPackPreview()
         guard !chosen.isEmpty else { status = "請選擇至少一個來源。"; return }
         if let locked = chosen.first(where: { $0.encrypted && $0.password.isEmpty }) {
             status = "「\(locked.name)」需要密碼，請輸入後再處理。"; return
@@ -1583,46 +1868,25 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
             guard chosen.allSatisfy({ (Int($0.volume) ?? 0) > 0 }) else { status = "所選來源都需要有效的卷號。"; return }
             guard Set(chosen.map { Int($0.volume)! }).count == chosen.count else { status = "同一卷選了多個來源，請只選一個。"; return }
         }
-        struct Job { var source: Source; var destination: String; var overwrite: Bool }
-        var jobs: [Job] = []
-        var skipped: [String] = []
+        isRetryPreview = retrying
         var outputPlan = packOutputPlan()
-        for s in chosen {
+        pendingPack = chosen.map { s in
             let outputFolder = folder.isEmpty ? URL(fileURLWithPath: s.path).deletingLastPathComponent() : URL(fileURLWithPath: folder)
             let destination = outputFolder.appendingPathComponent(target(s)).path
-            var output = destination; var overwrite = false
-            if let collision = outputPlan.collision(at: destination) {
-                let filename = URL(fileURLWithPath: destination).lastPathComponent
-                let alert = NSAlert()
-                let allowsOverwrite = collision == .existingFile
-                switch collision {
-                case .source:
-                    alert.messageText = "輸出檔名與已載入的來源相同"
-                    alert.informativeText = "\(filename)\n另存新檔以保留來源。"
-                case .planned:
-                    alert.messageText = "此批已有工作使用相同輸出檔名"
-                    alert.informativeText = filename
-                case .existingFile, .existingDirectory:
-                    alert.messageText = "已存在同名項目"
-                    alert.informativeText = filename
-                }
-                alert.addButton(withTitle: "跳過")
-                alert.addButton(withTitle: "另存新檔")
-                if allowsOverwrite { alert.addButton(withTitle: "覆蓋") }
-                let answer = alert.runModal()
-                if answer == .alertFirstButtonReturn { skipped.append("跳過：\(s.name)"); continue }
-                if answer == .alertSecondButtonReturn {
-                    output = outputPlan.availableAlternative(to: destination)
-                } else if answer == .alertThirdButtonReturn && allowsOverwrite {
-                    let confirm = NSAlert(); confirm.alertStyle = .warning; confirm.messageText = "確認覆蓋現有 RAR？"; confirm.informativeText = URL(fileURLWithPath:destination).lastPathComponent; confirm.addButton(withTitle:"覆蓋"); confirm.addButton(withTitle:"取消")
-                    if confirm.runModal() != .alertFirstButtonReturn { skipped.append("跳過：\(s.name)"); continue }
-                    overwrite = true
-                } else { continue }
-            }
-            outputPlan.reserve(output)
-            jobs.append(Job(source:s,destination:output,overwrite:overwrite))
+            let conflict = outputPlan.collision(at: destination)
+            let alternate = conflict == nil ? nil : outputPlan.availableAlternative(to: destination)
+            let stamp = conflict == .existingFile ? SourceStamp.overwriteStamp(destination) : nil
+            outputPlan.reserve(destination)
+            if let alternate { outputPlan.reserve(alternate) }
+            return PackRow(source: s, destination: destination, conflict: conflict,
+                           alternate: alternate, overwriteStamp: stamp, action: conflict == nil ? .create : .skip)
         }
-        results = skipped
+    }
+
+    func startPack(confirmedOverwrite: Bool = false) {
+        guard !busy, !pendingPack.isEmpty else { return }
+        let jobs = pendingPack.filter { $0.action != .skip }
+        guard confirmedOverwrite || jobs.allSatisfy({ $0.action != .overwrite }) else { return }
         guard !jobs.isEmpty else { status = "沒有需要處理的來源。"; return }
         let unit = numberKind == "chapter" ? "話" : "卷"
         let batchDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("comic-batch-\(UUID().uuidString)")
@@ -1634,11 +1898,21 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
             try? FileManager.default.removeItem(at: batchDirectory)
             status = "無法建立處理工作：\(error.localizedDescription)"; return
         }
+        var outcomes = packOutcomes
+        let skipped = pendingPack.filter { $0.action == .skip }
+        for row in skipped { outcomes[row.id] = .skipped }
+        for row in jobs { outcomes[row.id] = .unfinished }
+        let previousOutcomes = outcomes
+        let replacedIDs = Set(isRetryPreview ? pendingPack.map(\.id) : sources.map(\.id))
+        packResults.removeAll { replacedIDs.contains($0.sourceID) }
+        packResults += skipped.map { ($0.id, "跳過：\($0.source.name)") }
+        cancelPackPreview()
         packControl = control; packState = "run"
-        let protectedSources = outputPlan
+        let protectedSources = packOutputPlan()
         busy = true; let py = python; let backend = resources.appendingPathComponent("comic_backend.py").path
         DispatchQueue.global(qos:.userInitiated).async {
             var completed = 0
+            var outcomes = previousOutcomes
             func cancelled() -> Bool {
                 (try? String(contentsOf: control, encoding: .utf8)) == "cancel"
             }
@@ -1646,9 +1920,18 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                 if cancelled() { break }
                 // Check again after all confirmation dialogs. A path may
                 // have started pointing to a source since planning.
-                if protectedSources.protectsSource(at: job.destination) {
+                if protectedSources.protectsSource(at: job.output) {
+                    outcomes[job.id] = .failed
                     DispatchQueue.main.async {
-                        self.results.append("失敗：\(job.source.name) — 輸出名稱與已載入的來源相同。")
+                        self.packResults.append((job.id, "失敗：\(job.source.name) — 輸出名稱與已載入的來源相同。"))
+                    }
+                    continue
+                }
+                if job.action == .overwrite,
+                   SourceStamp.overwriteStamp(job.output) != job.overwriteStamp {
+                    outcomes[job.id] = .failed
+                    DispatchQueue.main.async {
+                        self.packResults.append((job.id, "失敗：\(job.source.name) — 預覽後同名檔案已變更，請重新確認。"))
                     }
                     continue
                 }
@@ -1656,10 +1939,12 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                 DispatchQueue.main.async { self.status = "正在處理 \(currentJob)" }
                 let progressFile = batchDirectory.appendingPathComponent("progress-\(index).json")
                 var lastProgress: PackProgress?
-                var args = [backend,"pack",job.source.path,"--destination",job.destination,
+                var args = [backend,"pack",job.source.path,"--destination",job.output,
                             "--control",control.path,"--progress-file",progressFile.path]
                 if !job.source.password.isEmpty { args += ["--password",job.source.password] }
-                if job.overwrite { args.append("--overwrite") }
+                if job.action == .overwrite, let stamp = job.overwriteStamp {
+                    args += ["--overwrite", "--expected-destination", stamp]
+                }
                 do {
                     let result = try Self.run(py, args) {
                         guard let data = try? Data(contentsOf: progressFile),
@@ -1669,19 +1954,222 @@ func seriesPublishers(_ group: [Source]) -> Set<String> {
                         DispatchQueue.main.async { self.status = "\(progress.label) · \(currentJob)" }
                     }
                     completed += 1
+                    outcomes[job.id] = .succeeded
                     let pages = result["page_count"] as? Int ?? 0
-                    DispatchQueue.main.async { self.results.append("完成：\(URL(fileURLWithPath:job.destination).lastPathComponent)（\(pages) 頁）") }
+                    DispatchQueue.main.async { self.packResults.append((job.id, "完成：\(URL(fileURLWithPath:job.output).lastPathComponent)（\(pages) 頁）")) }
                 } catch {
                     if cancelled() { break }
-                    DispatchQueue.main.async { self.results.append("失敗：\(job.source.name) — \(error.localizedDescription)") } }
+                    outcomes[job.id] = .failed
+                    DispatchQueue.main.async {
+                        self.packResults.append((job.id, "失敗：\(job.source.name) — \(error.localizedDescription)"))
+                    }
+                }
             }
             let count = completed
+            let batchOutcomes = outcomes
             DispatchQueue.main.async {
                 let stopped = self.packState == "cancel"
+                self.packOutcomes = batchOutcomes
+                if stopped {
+                    self.packResults += jobs.filter { batchOutcomes[$0.id] == .unfinished }
+                        .map { ($0.id, "未完成：\($0.source.name)") }
+                }
                 self.busy = false; self.packState = ""; self.packControl = nil
                 try? FileManager.default.removeItem(at: batchDirectory)
                 self.status = stopped ? "已取消處理，已保留 \(count) \(unit)成功輸出。" : "處理完成：\(count)/\(jobs.count) \(unit)成功。請查看下方結果。"
             }
+        }
+    }
+}
+
+// A separate viewport keeps copyright-page verification readable while leaving
+// the original preview, text evidence, and archive contents unchanged.
+private final class CopyrightImageView: NSImageView {
+    private var dragOrigin: NSPoint?
+    private var clipOrigin: NSPoint?
+
+    override func mouseDown(with event: NSEvent) {
+        guard let clip = enclosingScrollView?.contentView else { return }
+        dragOrigin = event.locationInWindow
+        clipOrigin = clip.bounds.origin
+        NSCursor.closedHand.push()
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragOrigin, let initial = clipOrigin,
+              let clip = enclosingScrollView?.contentView else { return }
+        let point = event.locationInWindow
+        let scale = max(enclosingScrollView?.magnification ?? 1, 0.001)
+        let proposed = NSRect(origin: NSPoint(x: initial.x - (point.x - start.x) / scale,
+                                               y: initial.y - (point.y - start.y) / scale),
+                              size: clip.bounds.size)
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        enclosingScrollView?.reflectScrolledClipView(clip)
+    }
+    override func mouseUp(with event: NSEvent) {
+        if dragOrigin != nil { NSCursor.pop() }
+        dragOrigin = nil; clipOrigin = nil
+    }
+}
+
+private final class CopyrightScrollView: NSScrollView {
+    var fitScale: CGFloat = 1
+    var initialized = false
+    private var lastViewport: NSSize = .zero
+    override func layout() {
+        super.layout()
+        guard let doc = documentView, doc.frame.width > 0, doc.frame.height > 0,
+              contentView.frame.width > 0, contentView.frame.height > 0 else { return }
+        let viewport = contentView.frame.size
+        guard !initialized || viewport != lastViewport else { return }
+        let relative = initialized ? magnification / fitScale : 1
+        fitScale = min(viewport.width / doc.frame.width, viewport.height / doc.frame.height)
+        minMagnification = fitScale * 0.5; maxMagnification = fitScale * 8
+        lastViewport = viewport
+        initialized = true
+        magnification = min(max(relative, 0.5), 8) * fitScale
+    }
+}
+
+private struct CopyrightImageViewport: NSViewRepresentable {
+    let image: NSImage
+    @Binding var zoom: Double
+
+    final class Coordinator {
+        var zoom: Binding<Double>
+        var observation: NSKeyValueObservation?
+        init(zoom: Binding<Double>) { self.zoom = zoom }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(zoom: $zoom) }
+    func makeNSView(context: Context) -> CopyrightScrollView {
+        let scroll = CopyrightScrollView()
+        scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true; scroll.allowsMagnification = true
+        scroll.drawsBackground = true; scroll.backgroundColor = .windowBackgroundColor
+        let imageView = CopyrightImageView(frame: NSRect(origin: .zero, size: image.size))
+        imageView.image = image; imageView.imageScaling = .scaleProportionallyUpOrDown
+        scroll.documentView = imageView
+        context.coordinator.observation = scroll.observe(\.magnification, options: [.new]) { view, _ in
+            guard view.initialized, view.fitScale > 0 else { return }
+            let value = Double(view.magnification / view.fitScale)
+            DispatchQueue.main.async {
+                if abs(context.coordinator.zoom.wrappedValue - value) > 0.005 {
+                    context.coordinator.zoom.wrappedValue = value
+                }
+            }
+        }
+        return scroll
+    }
+    func updateNSView(_ scroll: CopyrightScrollView, context: Context) {
+        context.coordinator.zoom = $zoom
+        guard scroll.initialized else { return }
+        let target = CGFloat(min(max(zoom, 0.5), 8)) * scroll.fitScale
+        if abs(scroll.magnification - target) > 0.001 {
+            let clip = scroll.contentView.bounds
+            scroll.setMagnification(target, centeredAt: NSPoint(x: clip.midX, y: clip.midY))
+        }
+    }
+}
+
+private final class CopyrightZoomState: ObservableObject {
+    @Published var zoom = 1.0
+}
+private struct CopyrightImageSheet: View {
+    let image: NSImage
+    let status: String?
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var state = CopyrightZoomState()
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("版權頁預覽").font(.headline)
+                Spacer()
+                Button("縮小") { state.zoom = max(0.5, state.zoom / 1.25) }.disabled(state.zoom <= 0.5)
+                Text("\(Int((state.zoom * 100).rounded()))%")
+                    .monospacedDigit().frame(width: 55)
+                Button("放大") { state.zoom = min(8, state.zoom * 1.25) }.disabled(state.zoom >= 8)
+                Button("適合視窗") { state.zoom = 1 }
+                Button("關閉") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            CopyrightImageViewport(image: image, zoom: $state.zoom).id(ObjectIdentifier(image))
+            if let status {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+            Text("可用觸控板捏合縮放、捲動，或拖曳圖片查看。")
+                .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(16)
+        .frame(minWidth: 560, idealWidth: 800, minHeight: 420, idealHeight: 650)
+    }
+}
+
+private final class BatchPackConfirmation: ObservableObject {
+    @Published var confirmingOverwrite = false
+}
+
+private struct BatchPackPreview: View {
+    @ObservedObject var model: Model
+    @StateObject private var confirmation = BatchPackConfirmation()
+
+    private var overwrites: [Model.PackRow] { model.pendingPack.filter { $0.action == .overwrite } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("批次打包預覽").font(.title2.bold())
+            if model.pendingPack.contains(where: { $0.conflict != nil }) {
+                HStack {
+                    Button("跳過所有衝突") { model.setPackConflicts(.skip) }
+                    Button("所有衝突另存新檔") { model.setPackConflicts(.alternate) }
+                }
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(model.pendingPack) { row in
+                        HStack(spacing: 16) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(row.source.name).font(.headline).lineLimit(2)
+                                Text(row.output).font(.caption).foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                if let conflict = row.conflictLabel {
+                                    Text(conflict).font(.caption).foregroundStyle(.orange)
+                                }
+                            }
+                            Spacer()
+                            Picker("處理方式", selection: Binding(
+                                get: { model.pendingPack.first(where: { $0.id == row.id })?.action ?? row.action },
+                                set: { model.setPackAction($0, for: row.id) }
+                            )) {
+                                ForEach(row.allowedActions, id: \.self) { action in
+                                    Text(action.rawValue).tag(action)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 122)
+                            .accessibilityLabel("處理方式，\(row.source.name)")
+                        }.padding(.vertical, 8)
+                        Divider()
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(minHeight: 230, idealHeight: 390)
+            HStack {
+                Text("將處理 \(model.pendingPack.filter { $0.action != .skip }.count) 個來源")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { model.cancelPackPreview() }.keyboardShortcut(.cancelAction)
+                Button("開始打包") {
+                    if overwrites.isEmpty { model.startPack() }
+                    else { confirmation.confirmingOverwrite = true }
+                }.buttonStyle(.borderedProminent)
+                    .disabled(model.pendingPack.allSatisfy { $0.action == .skip })
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 620, idealWidth: 760)
+        .alert("確認覆蓋 \(overwrites.count) 個 RAR？", isPresented: $confirmation.confirmingOverwrite) {
+            Button("取消", role: .cancel) {}
+            Button("確認覆蓋", role: .destructive) { model.startPack(confirmedOverwrite: true) }
+        } message: {
+            Text(overwrites.prefix(5).map { URL(fileURLWithPath: $0.output).lastPathComponent }.joined(separator: "\n")
+                 + (overwrites.count > 5 ? "\n…" : ""))
         }
     }
 }
@@ -1711,7 +2199,7 @@ struct ContentView: View {
                             }
                         }.disabled(model.busy)
                     }
-                    if model.seriesOptions.contains(where: { !$0.confident && !$0.inferred && $0.id != model.selectedSeries }) {
+                    if !model.mergeableUnknownSeriesOptions.isEmpty {
                         Button("全部未確認來源移到此系列") { model.mergeUnknownSources() }.disabled(model.busy)
                     }
                 }
@@ -1752,7 +2240,7 @@ struct ContentView: View {
                                 Spacer(); Text(model.numberKind == "chapter" ? "話" : "Vol."); TextField(model.numberKind == "chapter" ? "話數" : "卷",text:$s.volume).textFieldStyle(.roundedBorder).frame(width:68)
                                 Button("辨識") { model.recognize(s) }.disabled(model.busy)
                                 Menu("系列") {
-                                    ForEach(model.seriesOptions.filter { $0.id != model.selectedSeries }) { option in
+                                    ForEach(model.mergeableSeriesOptions) { option in
                                         Button("移到：\(option.label)") { model.moveSource(s, to: option.id) }
                                     }
                                     Button("獨立成新系列") { model.separateSource(s) }
@@ -1784,7 +2272,7 @@ struct ContentView: View {
                                                     candidate.sourceIDs.contains(source.id)
                                                         && (source.colophonPreviewPath != nil || source.colophonText != nil)
                                                 }) { source in
-                                                    Button("查看\(source.authorSourceLabel)版權頁") { model.showAuthorEvidence(source) }
+                                                    Button("查看\(source.authorSourceLabel)版權頁") { model.showAuthorEvidence(source, candidate: candidate) }
                                                 }
                                             }
                                         }
@@ -1810,12 +2298,20 @@ struct ContentView: View {
                                     .padding(12)
                             }
                         } else if let image = model.preview {
-                            Image(nsImage: image).resizable().scaledToFit().padding(4)
+                            Button { model.openCopyrightImage(image) } label: {
+                                Image(nsImage: image).resizable().scaledToFit().padding(4)
+                            }
+                            .buttonStyle(.plain)
+                            .help("點擊放大版權頁")
+                            .accessibilityLabel("放大版權頁")
                         } else {
                             Text("選擇來源旁的「辨識」\n查看版權頁")
                                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
                         }
                     }.frame(height: 260)
+                    if model.previewIndex != -1 && model.preview != nil {
+                        Text("點擊圖片放大查看").font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button("上一頁") { model.turnPreview(-1) }
                             .disabled(model.previewIndex <= model.firstPreviewIndex)
@@ -1840,10 +2336,20 @@ struct ContentView: View {
                     Button("取消處理", role: .destructive) { model.changePackState("cancel") }
                         .disabled(model.packState == "cancel")
                 } else {
+                    if model.retryableCount > 0 {
+                        Button("重試失敗或未完成（\(model.retryableCount)）") { model.retryPack() }
+                            .disabled(model.busy)
+                    }
                     Button("處理目前系列") { model.pack() }.buttonStyle(.borderedProminent).disabled(model.busy || model.sources.isEmpty)
                 }
             }
-            if !model.results.isEmpty { ScrollView { VStack(alignment:.leading) { ForEach(model.results,id:\.self) { Text($0).font(.caption).textSelection(.enabled) } }.frame(maxWidth:.infinity,alignment:.leading) }.frame(height:90) }
+            if !model.results.isEmpty { ScrollView { VStack(alignment:.leading) { ForEach(Array(model.results.enumerated()), id: \.offset) { _, message in Text(message).font(.caption).textSelection(.enabled) } }.frame(maxWidth:.infinity,alignment:.leading) }.frame(height:90) }
+        }
+        .sheet(isPresented: Binding(get: { model.enlargedCopyrightImage != nil }, set: { if !$0 { model.closeCopyrightImage() } })) {
+            if let image = model.enlargedCopyrightImage { CopyrightImageSheet(image: image, status: model.originalPreviewStatus) }
+        }
+        .sheet(isPresented: Binding(get: { !model.pendingPack.isEmpty }, set: { if !$0 { model.cancelPackPreview() } })) {
+            BatchPackPreview(model: model)
         }
         .padding(16)
         .frame(minWidth: 930, maxWidth: .infinity, minHeight: 620, maxHeight: .infinity, alignment: .topLeading)

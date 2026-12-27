@@ -33,7 +33,7 @@ class AuthorReviewGuiTests(unittest.TestCase):
                     authors.append({"role": "漫畫", "name": "疾狼" if first else "疾狠"})
                 print(json.dumps({
                     "ok": True, "identified": True, "confidence": "high",
-                    "title": "測試作品", "volume": "1" if first else "3" if third else "2",
+                    "title": "測試作品", "volume": "1" if first or "revised-volume" in sys.argv else "3" if third else "2",
                     "authors": authors,
                     "author_candidates": [{"role": "角色原案", "name": "甲"}, {"role": "角色原案", "name": "乙"}] if third else [],
                     "evidence_text": "作者：江藤俊司" if first or third else "",
@@ -93,6 +93,13 @@ class AuthorReviewGuiTests(unittest.TestCase):
                         precondition(model.authors == "我的作者" && model.authorReviewWarning == nil)
                         model.useRecognizedAuthors()
                         precondition(model.authors == "江藤俊司" && model.authorReviewWarning != nil)
+                        let revised = model.sources.firstIndex { $0.id == secondVolume.id }!
+                        precondition(model.sources[revised].chosen)
+                        model.sources[revised].password = "revised-volume"
+                        model.recognize(model.sources[revised])
+                        await waitUntilIdle(model)
+                        let matches = model.sources.filter { $0.volume == "1" }
+                        precondition(matches.count == 2 && matches.allSatisfy { !$0.chosen })
                         print("PASS")
                     }
                 }

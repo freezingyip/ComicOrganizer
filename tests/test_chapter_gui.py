@@ -19,6 +19,8 @@ class ChapterGuiTests(unittest.TestCase):
                              "series":"BLUE LOCK","series_confident":False,
                              "series_inferred":True,"kind":"folder",
                              "page_count":20,"error":None,"encrypted":True})
+            rows.append({"name":"volume.zip","path":str(d/"volume.zip"),"volume":1,
+                         "number_kind":"volume","kind":"zip","page_count":20,"error":None,"encrypted":True})
             data={"ok":True,"sources":rows}
             (d/"comic_backend.py").write_text("import json\nprint("+repr(json.dumps(data,ensure_ascii=False))+")\n")
             source=(ROOT/"ComicOrganizer/ComicOrganizer.swift").read_text().replace("@main struct ComicOrganizerApp:","struct ComicOrganizerApp:")
@@ -27,10 +29,14 @@ class ChapterGuiTests(unittest.TestCase):
               @MainActor static func main() async {
                 let model=Model(); model.scan(CommandLine.arguments[1])
                 for _ in 0..<100 { if !model.busy { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
-                precondition(!model.busy && model.seriesOptions.count == 3)
+                precondition(!model.busy && model.seriesOptions.count == 4)
                 precondition(model.seriesOptions.allSatisfy { !$0.confident && !$0.inferred })
                 precondition(model.title == "" && model.numberKind == "chapter")
+                let volumeSeries = model.seriesOptions.first { $0.label.contains("volume.zip") }!.id
+                model.moveSource(model.sources[0], to: volumeSeries)
+                precondition(model.numberKind == "chapter" && model.status.contains("不能合併"))
                 model.mergeUnknownSources()
+                precondition(model.seriesOptions.count == 2)
                 precondition(model.sources.count == 3 && model.sources.allSatisfy { !$0.chosen && $0.encrypted })
                 model.title="BLUE LOCK"
                 let chapter = model.sources.first { $0.volume == "364.2" }!

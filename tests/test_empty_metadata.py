@@ -38,6 +38,8 @@ class EmptyMetadataTests(unittest.TestCase):
                 precondition(model.target(chapter) == "[BLUE LOCK][作者][東立][電子版]Ch.364.2.rar")
                 model.title = ""; model.authors = ""; model.publisher = ""; model.edition = ""
                 model.sources = [chapter]; model.pack()
+                precondition(!model.busy && model.pendingPack.first?.output.hasSuffix("Ch.364.2.rar") == true)
+                model.startPack()
                 for _ in 0..<200 { if !model.busy { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
                 precondition(!model.busy && model.results.count == 1 && model.results[0].contains("Ch.364.2.rar"), "Empty chapter metadata must be accepted")
                 model.numberKind = "volume"
@@ -48,6 +50,8 @@ class EmptyMetadataTests(unittest.TestCase):
                 precondition(model.target(vol) == "[書名][作者][東立][電子版]Vol.04.rar")
                 model.title = ""; model.authors = ""; model.publisher = ""; model.edition = ""
                 model.sources = [vol]; model.pack()
+                precondition(!model.busy && model.pendingPack.first?.output.hasSuffix("Vol.04.rar") == true)
+                model.startPack()
                 for _ in 0..<200 { if !model.busy { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
                 precondition(!model.busy && model.results.count == 1 && model.results[0].contains("Vol.04.rar"), "Empty volume metadata must be accepted")
                 let invalid = Source(path:"", name:"", kind:"folder", volume:"3/2", count:nil, error:nil, encrypted:false, chosen:true)

@@ -3,10 +3,29 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from comic_backend import detect_volume, scan_directory, scan_selection, preview, populate
+from comic_backend import detect_series, detect_volume, scan_directory, scan_selection, preview, populate
 
 
 class VolumeDetectionTests(unittest.TestCase):
+    def test_explicit_volume_markers_preserve_large_and_fractional_numbers(self):
+        for filename, volume in [('作品 Vol.12345.rar', 12345), ('作品 Vol.01.5.rar', '01.5'),
+                                 ('作品 (12345).cbz', 12345), ('作品 第12345卷.zip', 12345)]:
+            with self.subTest(filename=filename):
+                self.assertEqual(detect_volume(filename, is_file=True), volume)
+                self.assertEqual(detect_series(filename, is_file=True), ('作品', 'explicit'))
+
+    def test_scan_and_preview_accept_superscript_digits_in_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / '²'
+            folder.mkdir()
+            (folder / '².png').write_bytes(b'superscript')
+            (folder / '10.png').write_bytes(b'ten')
+            (folder / '２.png').write_bytes(b'two')
+            self.assertEqual([item['name'] for item in scan_directory(root)['sources']], ['²'])
+            self.assertEqual([page['label'] for page in preview(folder, root / 'preview')['pages']],
+                             ['２.png', '10.png', '².png'])
+
     def test_zip_disguised_as_rar(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

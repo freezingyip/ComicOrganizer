@@ -144,8 +144,8 @@ class ColophonIdentificationTests(unittest.TestCase):
                                       '<item id="credits" href="credits.xhtml"/></manifest><spine><itemref idref="image"/>'
                                       '<itemref idref="credits"/></spine></package>')
                         book.writestr('001.png', b'test page')
-                        book.writestr('credits.xhtml', f'<html><body{role}><p>出版者：東立出版社</p>'
-                                      '<p>原作：甲</p><p>漫畫：乙</p><script>作者：錯誤</script></body></html>')
+                        book.writestr('credits.xhtml', f'<html><body{role}><p>出版者：\n <strong>東立出版社</strong></p>'
+                                      '<p>原作：\n <span>甲</span></p><p>漫畫：乙</p><script>作者：錯誤</script></body></html>')
                     with patch.object(ci.comic_ocr, 'recognize', return_value={'pages': [{'passes': []}]}):
                         result = ci.identify(source)
                     self.assertFalse(result['identified'])
@@ -154,6 +154,110 @@ class ColophonIdentificationTests(unittest.TestCase):
                         self.assertEqual(result['authors'], [{'role': '原作', 'name': '甲'},
                                                              {'role': '漫畫', 'name': '乙'}])
                         self.assertNotIn('錯誤', result['evidence_text'])
+
+    def test_text_only_epub_confirms_explicit_title_and_checks_the_same_last_four_documents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'filename ignored 12.epub'
+            for heading, volume, expected in [
+                ('<p>書名：文字作品 2</p>', '2', '文字作品'),
+                ('', '2', None),
+                ('<p>書名：文字作品 3</p>', '2', None),
+            ]:
+                with self.subTest(heading=heading):
+                    with zipfile.ZipFile(source, 'w') as book:
+                        book.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
+                        manifest = ''.join(f'<item id="p{n}" href="chapter-{n}.xhtml"/>' for n in range(1, 6))
+                        spine = ''.join(f'<itemref idref="p{n}"/>' for n in range(1, 6))
+                        book.writestr('book.opf', f'<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>')
+                        book.writestr('chapter-1.xhtml', '<html><body role="doc-colophon">'
+                                      '<p>書名：不在最後四頁的作品</p><p>出版者：尖端出版</p>'
+                                      '<p>作者：不應匯入</p></body></html>')
+                        for n in range(2, 5):
+                            book.writestr(f'chapter-{n}.xhtml', '<html><body><p>附錄</p></body></html>')
+                        book.writestr('chapter-5.xhtml', f'<html><body role="doc-colophon">{heading}'
+                                      f'<p>卷號：{volume}</p><p>出版者：東立出版社</p>'
+                                      '<p>原作：甲</p><p>漫畫：乙</p></body></html>')
+                    with patch.object(ci.comic_ocr, 'recognize') as recognize:
+                        result = ci.identify(source)
+                    recognize.assert_not_called()
+                    self.assertEqual((result['pages_checked'], result['pages_available']), (4, 4))
+                    self.assertEqual(result['page_count'], 5)
+                    self.assertEqual([a['name'] for a in result['authors']], ['甲', '乙'])
+                    self.assertEqual(result['identified'], expected is not None)
+                    self.assertEqual(result['title'], expected or '')
+                    self.assertEqual(result['volume'], volume if expected else None)
+                    if not expected:
+                        self.assertTrue(result['fallback_eligible'])
+
+    def test_complete_text_colophon_can_confirm_series_beside_partial_image_credits(self):
+        rows = ['漫畫：乙', '出版者：青文出版社', '出版日期：2026年2月1日',
+                'ISBN：9781234567897', '版權所有']
+        text_name = 'colophon.xhtml'
+        preview = {'pages': [{'path': '/tmp/page.png', 'label': 'page.png', 'page_id': 'image:0', 'spine_slot': 1}],
+                   'spine_documents': [text_name, 'page.png'],
+                   'spine_text': {text_name: {'blocks': [
+                       '書名：測試作品 1\n原作：甲\n出版者：青文出版社\nISBN：9781234567897',
+                   ], 'colophon': True}}}
+        for isbn, expected in [('9781234567897', True), ('9781234567898', False)]:
+            with self.subTest(isbn=isbn):
+                rows[3] = 'ISBN：' + isbn
+                image = {'passes': [{'lines': [line(row, .8 - index * .05)
+                                              for index, row in enumerate(rows)]}]}
+                with patch.object(ci.comic_backend, 'preview', return_value=preview), \
+                     patch.object(ci.comic_ocr, 'recognize', return_value={'pages': [image]}):
+                    result = ci.identify('fixture.epub')
+                self.assertEqual(result['identified'], expected)
+                self.assertEqual(result['title'], '測試作品' if expected else '')
+                self.assertEqual((result['pages_checked'], result['pages_available']), (2, 2))
+                self.assertEqual([credit['name'] for credit in result['authors']], ['甲', '乙'] if expected else ['乙'])
+
+    def test_matching_text_pages_fill_split_credits_without_reading_fifth_page(self):
+        documents = {
+            'writer.xhtml': {'blocks': ['書名：測試作品 1\n原作：甲\n出版者：東立出版社\nISBN：9781234567897'], 'colophon': True},
+            'artist.xhtml': {'blocks': ['漫畫：乙\nISBN：9781234567897'], 'colophon': True},
+        }
+        info = {'pages': [], 'spine_documents': ['writer.xhtml', 'artist.xhtml', None, None], 'spine_text': documents}
+        with patch.object(ci.comic_backend, 'preview', return_value=info):
+            result = ci.identify('fixture.epub')
+        self.assertTrue(result['identified'])
+        self.assertEqual((result['title'], result['volume'], result['publisher']), ('測試作品', '1', '東立'))
+        self.assertEqual(result['authors'], [{'role': '原作', 'name': '甲'}, {'role': '漫畫', 'name': '乙'}])
+        self.assertEqual(result['credit_pages'][1]['page'], 'text:artist.xhtml')
+        self.assertEqual((result['pages_checked'], result['pages_available']), (2, 4))
+        documents['artist.xhtml']['blocks'] = ['漫畫：乙\nISBN：9781234567898']
+        self.assertEqual(ci._epub_text_credits(documents, set()), {})
+
+    def test_unreadable_epub_spine_slot_does_not_count_as_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'example.epub'
+            with zipfile.ZipFile(source, 'w') as book:
+                book.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
+                book.writestr('book.opf', '<package><manifest><item id="credits" href="credits.xhtml"/></manifest>'
+                              '<spine><itemref idref="missing"/><itemref idref="credits"/></spine></package>')
+                book.writestr('credits.xhtml', '<html><body role="doc-colophon"><p>出版者：東立出版社</p>'
+                              '<p>原作：甲</p></body></html>')
+            result = ci.identify(source)
+            self.assertFalse(result['identified'])
+            self.assertEqual((result['pages_checked'], result['pages_available']), (1, 2))
+            self.assertFalse(result['fallback_eligible'])
+            self.assertEqual(result['authors'], [{'role': '原作', 'name': '甲'}])
+
+    def test_epub_combines_title_and_publisher_on_separate_same_edition_pages(self):
+        for publisher_isbn, identified in [('9781234567897', True), ('9781234567898', False)]:
+            with self.subTest(publisher_isbn=publisher_isbn):
+                text = {
+                    'too-early.xhtml': {'colophon': True, 'blocks': ['書名：其他作品 3\n出版者：東立出版社']},
+                    'book.xhtml': {'colophon': True, 'blocks': ['書名：測試作品\n原作：測試作者\nISBN：9781234567897']},
+                    'publisher.xhtml': {'colophon': True, 'blocks': [f'卷號：8\n出版者：青文出版社\nISBN：{publisher_isbn}']},
+                }
+                info = {'pages': [], 'spine_documents': ['book.xhtml', 'publisher.xhtml', 'blank1.xhtml', 'blank2.xhtml'],
+                        'spine_text': {name: text[name] for name in ('book.xhtml', 'publisher.xhtml')}}
+                with patch.object(ci.comic_backend, 'preview', return_value=info):
+                    result = ci.identify('fixture.epub')
+                self.assertEqual(result['identified'], identified)
+                self.assertEqual(result['pages_available'], 4)
+                if identified:
+                    self.assertEqual((result['title'], result['volume'], result['publisher']), ('測試作品', '8', '青文'))
 
     def test_epub_text_adds_missing_credits_without_overriding_image_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,6 +268,8 @@ class ColophonIdentificationTests(unittest.TestCase):
                 ('測試作品 1', '丙', True, True),
                 ('其他作品 1', '錯誤署名', True, False),
                 ('測試作品 2', '錯誤署名', True, False),
+                ('測試作品', '沒有卷號的署名', True, False),
+                (None, '其他書的署名', True, False),
                 (None, '錯誤署名', False, False),
             ]:
                 with self.subTest(title=title, creator=creator, marked=marked):
@@ -183,7 +289,7 @@ class ColophonIdentificationTests(unittest.TestCase):
                         result = ci.identify(source, output=root / 'preview')
                     self.assertTrue(result['identified'])
                     self.assertEqual((result['title'], result['volume']), ('測試作品', '1'))
-                    self.assertEqual(result['pages_checked'], 1)
+                    self.assertEqual((result['pages_checked'], result['pages_available']), (2, 2))
                     self.assertTrue(Path(result['evidence_path']).is_file())
                     self.assertEqual(bool(result.get('evidence_text')), merge)
                     if merge and creator == '丙':

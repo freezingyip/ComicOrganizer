@@ -280,8 +280,11 @@ def parse_pages(pages: list[dict]) -> tuple[dict, list[str]]:
     distribution_publishers = [(p, c["priority"]) for c in candidates if c["publisher_via_distribution"] for p in c["publishers"]]
     branded_publishers = [(p, c["priority"]) for c in candidates for p in c["branded_publishers"]]
     metadata["publisher"] = select(explicit_publishers or distribution_publishers, "出版社")
+    if metadata["publisher"]:
+        metadata["publisher_evidence"] = "explicit" if explicit_publishers else "distribution"
     if not metadata["publisher"] and branded_publishers:
         metadata["publisher"] = select(branded_publishers, "出版社")
+        metadata["publisher_evidence"] = "brand"
         warnings.append("出版社根據版權頁上的電子書品牌推測，請確認。")
     elif metadata["publisher"] and any(p != metadata["publisher"] for p, _ in branded_publishers):
         warnings.append("版權頁中的出版社與電子書品牌不一致，請確認。")

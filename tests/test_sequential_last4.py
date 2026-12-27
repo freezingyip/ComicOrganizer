@@ -3,10 +3,16 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import comic_backend
 import comic_identify
+
+
+def colophon(*rows):
+    lines = [{'text': text, 'x': .16, 'width': .5, 'y': .85 - index * .03,
+              'height': .02, 'confidence': .9} for index, text in enumerate(rows)]
+    return {'passes': [{'lines': lines}]}
 
 
 class LastFourTests(unittest.TestCase):
@@ -51,7 +57,9 @@ class LastFourTests(unittest.TestCase):
             def identify(pages):
                 label = pages[0]['label']
                 if label == 'page-7.jpg': return {'identified': False, 'confidence': 'uncertain', 'warnings': ['有歧義']}
-                if label == 'page-5.jpg': return {'identified': True, 'confidence': 'high', 'title': '作品', 'volume': '1', 'warnings': []}
+                if label == 'page-5.jpg':
+                    return {'identified': True, 'confidence': 'high', 'title': '作品', 'volume': '1',
+                            'authors': [{'role': '作者', 'name': '甲'}], 'publisher': '青文', 'warnings': []}
                 return {'identified': False, 'confidence': 'none', 'warnings': []}
             with patch.object(comic_identify.comic_backend, 'preview', return_value=previews) as preview, \
                  patch.object(comic_identify.comic_ocr, 'recognize', side_effect=recognize), \
@@ -65,7 +73,160 @@ class LastFourTests(unittest.TestCase):
             self.assertEqual([p['label'] for p in result['preview_pages']], [f'page-{n}.jpg' for n in range(5, 8)])
             self.assertTrue(any('歧義' in w for w in result['warnings']))
             self.assertFalse(paths[0].exists())
-            preview.assert_called_once_with('/book', tmp, password=None, tail_only=True)
+            preview.assert_called_once_with('/book', tmp, password=None, tail_only=True, reading=ANY)
+
+    def identify_image_pages(self, *pages):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f'{i}.jpg' for i in range(1, len(pages) + 1)]
+            for path in paths:
+                path.write_bytes(b'image')
+            previews = {'pages': [{'path': str(path), 'label': path.name} for path in paths], 'page_count': 150}
+            with patch.object(comic_identify.comic_backend, 'preview', return_value=previews), \
+                 patch.object(comic_identify.comic_ocr, 'recognize',
+                              side_effect=[{'pages': [page]} for page in reversed(pages)]) as recognize:
+                result = comic_identify.identify('/book', output=tmp, evidence_only=True)
+            self.assertEqual(recognize.call_count, result['pages_checked'])
+            return result
+
+    def test_same_edition_isbn_recovers_missing_author_and_keeps_primary_preview(self):
+        verified_title = colophon('測試作品 1', '原名：原題 1', '發行所：青文出版社',
+                                  'ISBN：978-957-123-456-7')
+        credits = colophon('原作：甲', '漫畫：乙', '版權所有', 'ISBN：9789571234567')
+        result = self.identify_image_pages(colophon('不應讀取'), credits, verified_title)
+        self.assertTrue(result['identified'])
+        self.assertEqual((result['title'], result['volume'], result['publisher']), ('測試作品', '1', '青文'))
+        self.assertEqual([credit['name'] for credit in result['authors']], ['甲', '乙'])
+        self.assertEqual(result['pages_checked'], 2)
+        self.assertEqual(Path(result['evidence_path']).name, '3.jpg')
+        self.assertEqual([preview['label'] for preview in result['preview_pages']], ['2.jpg', '3.jpg'])
+        self.assertTrue(any('補充作者' in warning for warning in result['warnings']))
+        self.assertFalse(any('未能確認作者' in warning for warning in result['warnings']))
+
+    def test_matching_title_volume_and_date_can_fill_publisher_from_already_read_page(self):
+        title = colophon('測試作品 2', '原名：原題 2', '作者：甲',
+                         '出版日期：2026年2月15日', '版權所有')
+        publisher = colophon('書名：測試作品 2', '出版者：青文出版社',
+                             '出版日期：2026/02/15', '版權所有')
+        result = self.identify_image_pages(colophon('不應讀取'), title, publisher)
+        self.assertTrue(result['identified'])
+        self.assertEqual(result['publisher'], '青文')
+        self.assertEqual([credit['name'] for credit in result['authors']], ['甲'])
+        self.assertEqual(result['pages_checked'], 2)
+        self.assertEqual(Path(result['evidence_path']).name, '2.jpg')
+        self.assertTrue(any('補充出版社' in warning for warning in result['warnings']))
+
+    def test_same_isbn_separate_manga_credit_completes_original_author(self):
+        title = colophon('測試作品 1', '原名：原題 1', '發行所：青文出版社',
+                         '原作：甲', 'ISBN：978-957-123-456-7')
+        artist = colophon('漫畫：乙', '作者：甲×乙', 'ISBN：9789571234567')
+        result = self.identify_image_pages(colophon('不應讀取'), artist, title)
+        self.assertTrue(result['identified'])
+        self.assertEqual(result['authors'], [
+            {'role': '原作', 'name': '甲'}, {'role': '漫畫', 'name': '乙'},
+        ])
+        self.assertEqual(result['pages_checked'], 2)
+        self.assertEqual([p['label'] for p in result['preview_pages']], ['2.jpg', '3.jpg'])
+        self.assertTrue(any('2.jpg' in warning and '補充漫畫' in warning for warning in result['warnings']))
+
+    def test_edition_reconciliation_exposes_conflict_for_only_the_affected_role(self):
+        title = colophon('測試作品 1', '原名：原題 1', '發行所：青文出版社', '原作：甲',
+                         'ISBN：978-957-123-456-7')
+        disputed = colophon('原作：丙', '漫畫：乙', 'ISBN：9789571234567')
+        result = self.identify_image_pages(disputed, title)
+        self.assertEqual(result['authors'], [{'role': '漫畫', 'name': '乙'}])
+        self.assertEqual(result['author_candidates'], [
+            {'role': '原作', 'name': '甲'}, {'role': '原作', 'name': '丙'},
+        ])
+        self.assertEqual({credit['name']: credit['page'] for credit in result['credit_pages']},
+                         {'甲': '2.jpg', '丙': '1.jpg', '乙': '1.jpg'})
+        self.assertTrue(any('原作辨識結果不一致' in warning for warning in result['warnings']))
+
+    def test_unread_role_label_extends_search_even_when_generic_author_present(self):
+        title = colophon('測試作品 1', '原名：原題 1', '發行所：青文出版社',
+                         '作者：甲', '角色設計：', 'ISBN：978-957-123-456-7')
+        design = colophon('角色原案：乙', 'ISBN：9789571234567')
+        result = self.identify_image_pages(colophon('不應讀取'), design, title)
+        self.assertEqual(result['authors'], [
+            {'role': '作者', 'name': '甲'}, {'role': '角色原案', 'name': '乙'},
+        ])
+        self.assertEqual(result['pages_checked'], 2)
+
+    def test_single_author_or_complete_split_credit_stays_fast(self):
+        for credits in [('作者：甲',), ('原作：甲', '漫畫：乙'), ('作者：甲', '作畫：乙')]:
+            with self.subTest(credits=credits):
+                title = colophon('測試作品 1', '原名：原題 1', '發行所：青文出版社',
+                                 *credits, 'ISBN：978-957-123-456-7')
+                result = self.identify_image_pages(colophon('不應讀取'), title)
+                self.assertTrue(result['identified'])
+                self.assertEqual(result['pages_checked'], 1)
+
+    def test_explicit_publisher_replaces_storefront_only_for_same_edition(self):
+        storefront = colophon('測試作品 1', '原名：原題 1', '原作：甲', '漫畫：乙',
+                              '出版日期：2026年4月2日', 'ISBN：9781234567897',
+                              'ebook.tongli.com.tw', '版權所有')
+        for isbn, expected in [('9781234567897', '青文'), ('9781234567898', '東立')]:
+            with self.subTest(isbn=isbn):
+                printed = colophon('發行所：青文出版社', f'ISBN：{isbn}', '版權所有')
+                result = self.identify_image_pages(printed, storefront)
+                self.assertEqual(result['publisher'], expected)
+                self.assertEqual(result['publisher_evidence'], 'explicit' if expected == '青文' else 'brand')
+                self.assertEqual(result['pages_checked'], 2)
+
+    def test_damaged_tail_page_is_read_only_if_needed_and_does_not_block_ocr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            book = root / 'book.cbz'
+            complete = colophon('測試作品 1', '原名：原題 1', '作者：甲',
+                                 '發行所：青文出版社', 'ISBN：9781234567897')
+            for damaged in ('002.png', '005.png'):
+                with self.subTest(damaged=damaged):
+                    with zipfile.ZipFile(book, 'w') as z:
+                        for i in range(1, 6):
+                            z.writestr(f'{i:03}.png', bytes([i]))
+                    with zipfile.ZipFile(book) as z:
+                        offset = z.getinfo(damaged).header_offset
+                    with book.open('r+b') as f:
+                        f.seek(offset + 30 + len(damaged))
+                        f.write(b'!')
+                    opened = []
+                    read = zipfile.ZipFile.read
+                    def track(z, item, *args, **kwargs):
+                        opened.append(item.filename)
+                        return read(z, item, *args, **kwargs)
+                    with patch.object(zipfile.ZipFile, 'read', track), patch.object(
+                        comic_identify.comic_ocr, 'recognize', return_value={'pages': [complete]}
+                    ) as recognize:
+                        result = comic_identify.identify(book, output=root / 'preview', evidence_only=True)
+                    self.assertTrue(result['identified'])
+                    self.assertEqual((result['pages_checked'], result['pages_available']), (1, 4))
+                    recognize.assert_called_once()
+                    self.assertEqual(opened, ['005.png'] if damaged == '002.png' else ['005.png', '004.png'])
+                    self.assertEqual(any(damaged in warning for warning in result['warnings']), damaged == '005.png')
+
+    def test_companion_with_disagreeing_edition_evidence_is_ignored(self):
+        title_rows = ('測試作品 1', '原名：原題 1', '發行所：青文出版社',
+                      '出版日期：2026年2月15日', 'ISBN：978-957-123-456-7')
+        companion_rows = ('書名：測試作品 1', '原名：原題 1', '發行所：青文出版社',
+                          '出版日期：2026年2月15日', 'ISBN：978-957-123-456-7', '作者：甲')
+        for index, conflict in [(0, '書名：別的作品 1'), (0, '書名：測試作品 2'), (1, '原名：不同原題'),
+                                (2, '發行所：尖端出版社'), (3, '出版日期：2026年3月15日'),
+                                (4, 'ISBN：978-957-123-456-8')]:
+            with self.subTest(conflict=conflict):
+                rows = list(companion_rows)
+                rows[index] = conflict
+                result = self.identify_image_pages(colophon(*rows), colophon(*title_rows))
+                self.assertTrue(result['identified'])
+                self.assertEqual(result['authors'], [])
+                self.assertEqual(result['publisher'], '青文')
+                self.assertEqual(result['pages_checked'], 2)
+
+    def test_same_title_alone_does_not_adopt_other_advertised_credits(self):
+        title = colophon('測試作品 1', '原名：原題 1', '發行所：青文出版社', '版權所有')
+        ad = colophon('書名：測試作品 1', '作者：另一位', '版權所有')
+        result = self.identify_image_pages(ad, title)
+        self.assertTrue(result['identified'])
+        self.assertEqual(result['authors'], [])
+        self.assertEqual(result['publisher'], '青文')
 
     def test_four_failures_do_not_claim_identification(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,6 +248,20 @@ class LastFourTests(unittest.TestCase):
              patch.object(comic_identify.comic_ocr, 'recognize', side_effect=RuntimeError('OCR failed')):
             result = comic_identify.identify('/book')
         self.assertFalse(result['identified'])
+        self.assertFalse(result['fallback_eligible'])
+
+    def test_partial_epub_credits_do_not_hide_raster_ocr_failure(self):
+        previews = {
+            'pages': [{'path': '/tmp/page.jpg', 'label': 'page.jpg', 'spine_slot': 1}],
+            'spine_documents': ['publisher.xhtml', 'page.jpg'],
+            'spine_text': {'publisher.xhtml': {'colophon': True, 'blocks': ['出版者：東立出版社\n作者：甲']}},
+        }
+        with patch.object(comic_identify.comic_backend, 'preview', return_value=previews), \
+             patch.object(comic_identify.comic_ocr, 'recognize', side_effect=RuntimeError('OCR failed')):
+            result = comic_identify.identify('book.epub')
+        self.assertFalse(result['identified'])
+        self.assertTrue(result['credits_verified'])
+        self.assertEqual(result['publisher'], '東立')
         self.assertFalse(result['fallback_eligible'])
 
     def test_parenthesized_original_excludes_imprint(self):

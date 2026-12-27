@@ -33,6 +33,13 @@ class ChapterDetectionTests(unittest.TestCase):
             self.assertEqual([x['volume'] for x in items], [1,2,'2.5'])
             self.assertTrue(all(x['series'] == 'Book' and x['series_inferred'] and not x['series_confident'] for x in items))
 
+    def test_full_width_chapter_numbers_can_be_used_by_the_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_numbered(root, '０３６４.２', 'book - chapter-364.2-42')
+            source = scan_directory(root)['sources'][0]
+            self.assertEqual((source['name'], source['chapter']), ('０３６４.２', '0364.2'))
+
     def test_mixed_non_numeric_items_do_not_get_parent_inference(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'Book'; root.mkdir()
